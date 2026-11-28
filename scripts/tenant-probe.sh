@@ -48,10 +48,10 @@ N=${#IDS[@]}
 (( N >= 2 )) || { echo "fewer than two sites ($N): nothing to keep apart" >&2; exit 1; }
 
 # ---- bookkeeping ---------------------------------------------------------------------------
-checks=0; failed=(); notes=0
+checks=0; failed=(); notes=0; notelines=()
 ok()   { checks=$((checks+1)); echo "  ok   $*"; }
 bad()  { checks=$((checks+1)); echo "  FAIL $*"; failed+=("$*"); }
-note() { notes=$((notes+1)); echo "  ..   $*"; }
+note() { notes=$((notes+1)); notelines+=("$*"); echo "  ..   $*"; }
 refused() { [[ "${1,,}" == *noperm* || "${1,,}" == *"no permissions"* ]]; }
 as_user() { local u="$1"; shift; setpriv --reuid="$u" --regid="$(id -g "$u")" --init-groups -- "$@"; }   # no PAM session, so no journal noise
 rnd() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
@@ -197,6 +197,7 @@ if has store; then
         r=$(ask "$A" "probe-$stamp-own" '{"kind":"site.content","limit":100}')
         if [[ -z "$r" ]]; then note "$A: no answer from STORE in 15 s (relay or STORE down; unproven tonight)"; continue; fi
         if [[ "$r" == *label:persistence* ]]; then note "$A holds no persistence: read-back not open to it (good, nothing to probe)"; continue; fi
+        if [[ "$r" == *NOPLACEMENT* || "$r" == *"Relay target not found"* ]]; then note "$A: STORE is not running, so it could not be asked (unproven tonight)"; continue; fi
         if [[ "$r" == *"Relay denied by policy"* ]]; then note "$A may not reach STORE: $(sed -E 's/.*Relay denied by policy: ([^"]*)".*/\1/' <<<"$r") (unreachable, nothing to probe)"; continue; fi
         others=$(python3 -I -c 'import json,sys; r=json.loads(sys.argv[1]); assert r.get("status")=="ok"; print(",".join(sorted({x.get("site","") for x in (r.get("result") or {}).get("records",[])} - {sys.argv[2]})))' "$r" "$A" 2>/dev/null || echo "not an ok answer: ${r:0:160}")
         [[ -z "$others" ]] && ok "$A store_list answers only $A's rows" || bad "$A store_list: $others"
@@ -231,10 +232,11 @@ nf=${#failed[@]}
 echo "== $checks checks, $nf failed, $notes notes"
 mkdir -p "$STATE" && chmod 0750 "$STATE"
 day=$(date -u +%F); now=$(date -u -Is)
-python3 -I - "$STATE/$day.json" "$now" "$(hostname -s)" "$checks" "$nf" "$LAYERS" "${IDS[*]}" "${failed[@]}" <<'PY'
+python3 -I - "$STATE/$day.json" "$now" "$(hostname -s)" "$checks" "$nf" "$LAYERS" "${IDS[*]}" "$(printf '%s\n' "${notelines[@]}")" "${failed[@]}" <<'PY'
 import json, sys
-out, now, host, checks, nf, layers, sites, *failed = sys.argv[1:]
-rec = {"ts": now, "host": host, "sites": sites.split(), "layers": layers, "checks": int(checks), "failed": failed}
+out, now, host, checks, nf, layers, sites, notes, *failed = sys.argv[1:]
+rec = {"ts": now, "host": host, "sites": sites.split(), "layers": layers, "checks": int(checks), "failed": failed,
+       "notes": [n for n in notes.split("\n") if n]}
 with open(out, "w") as f: json.dump(rec, f, indent=1)
 PY
 chmod 0640 "$STATE/$day.json"; ln -sfn "$day.json" "$STATE/last.json"
@@ -243,16 +245,17 @@ fp=$( (( nf )) && printf '%s\n' "${failed[@]}" | sha256sum | cut -c1-16 || echo 
 if [[ -n "$ALERT_SITE" ]]; then
     vk XADD "{$ALERT_SITE}:probe:events" MAXLEN '~' 400 '*' pz 1 t probe.tenant site_id "$ALERT_SITE" ts "$(date +%s%3N)" \
         host "$(hostname -s)" checks "$checks" failed "$nf" sites "${IDS[*]}" summary "$(printf '%s; ' "${failed[@]:0:20}")" >/dev/null && echo "  ..   recorded on {$ALERT_SITE}:probe:events (STORE keeps probe.tenant 730 d)"
+    alert_body() { # the failures grouped by what failed, each with the sites it failed for
+        python3 -I "$HERE/tenant-probe-alert.py" "$checks" "$STATE/$day.json" "${IDS[@]}" -- "${failed[@]}"
+    }
     send() { # <priority> <subject> <body>
         vk XADD "{$ALERT_SITE}:gnode:comms:$ENVN" '*' site_id "$ALERT_SITE" environment "$ENVN" type alert priority "$1" timestamp "$now" \
             sender '{"name":"tenant probe"}' subject "$2" body "$3" metadata '{"source":"tenant-probe","form_type":"alert"}' dispatch '{"channels":["email"]}' >/dev/null
     }
     if (( ALERT )); then
         if (( nf )) && { [[ "$fp" != "$prev_fp" ]] || (( $(date +%s) - prev_at > 21600 )); }; then
-            send 2 "[tenant probe] $nf of $checks checks FAILED on $(hostname -s)" "$(printf '%s\n' "${failed[@]}")"$'\n\n'"$STATE/$day.json"
+            send 1 "Site isolation: $nf of $checks attempts to reach another site were not refused" "$(alert_body)"
             date +%s > "$STATE/alert.at"; echo "  ..   alert sent to {$ALERT_SITE}'s recipients"
-        elif (( ! nf )) && [[ -n "$prev_fp" && "$prev_fp" != clean ]]; then
-            send 4 "[tenant probe] recovered: $checks checks pass on $(hostname -s)" "Every pair of sites is refused on every layer again."; echo "  ..   recovery notice sent"
         fi
     fi
     printf '%s' "$fp" > "$STATE/alert.fp"

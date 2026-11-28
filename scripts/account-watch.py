@@ -11,7 +11,7 @@ the alerts carry the findings alone. auto: report once daily-report.status is in
 Findings go through COMMS like the estate watch. Reads only.
   python3 -I account-watch.py [--accept [<id>] | --reject <id>] [--no-alert] [--root /]   (--root and the --cmd-* options exist for the tests)
 """
-import argparse, glob, hashlib, importlib.util, json, os, re, socket, subprocess, sys, time
+import argparse, glob, hashlib, importlib.util, ipaddress, json, os, re, socket, subprocess, sys, time
 
 PRIV_GROUPS = ["root", "sudo", "admin", "wheel", "docker", "lxd", "disk", "adm", "shadow", "geodineum-creds"]
 NOLOGIN = ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false", "")
@@ -52,6 +52,7 @@ def args_():
     a.add_argument("--cmd-docker", default="docker image ls --digests --format {{.Repository}}:{{.Tag}}@{{.Digest}}")
     a.add_argument("--cmd-ports", default="ss -H -ltnup")
     a.add_argument("--cmd-wg", default="wg show all listen-port")
+    a.add_argument("--cmd-vpn", default="ip -o -4 addr show dev wg-geodineum", help="the constellation's private network on this node")
     return a.parse_args()
 
 
@@ -215,9 +216,25 @@ def changes(old_state, now):
     return out
 
 
+def vpn_net(a):
+    m = re.search(r"\binet (\d+\.\d+\.\d+\.\d+/\d+)", sh(a.cmd_vpn, a) or "")
+    try:
+        return ipaddress.ip_network(m.group(1), strict=False) if m else None
+    except ValueError:
+        return None
+
+
+def in_net(ip, net):
+    try:
+        return net is not None and ipaddress.ip_address(ip) in net
+    except ValueError:
+        return False
+
+
 def digest(a, known_ips):
     """Logins and sudo in the last --hours: who, from where, how often; a source address not seen before is flagged."""
     flags, logins, sudo = [], {}, {}
+    vpn = vpn_net(a)
     since = time.time() - a.hours * 3600
     for l in (sh(a.cmd_last, a) or "").splitlines():
         p = l.split()
@@ -232,9 +249,18 @@ def digest(a, known_ips):
         user, ip = p[0], p[2]
         logins.setdefault(user, {}).setdefault(ip, 0)
         logins[user][ip] += 1
+        if ip == "0.0.0.0" and p[1].startswith("pts/"):
+            continue
         if ip not in known_ips.get(user, []):
-            flags.append(W.F("login", f"{user}|{ip}", f"login of {user} from {ip}", f"login: {user} from {ip}, an address this account never used before ({p[3][:16]})",
-                             "you, from a network not seen before (a phone, travel, a new provider)", event=True,
+            local = ip == "0.0.0.0"
+            inside = in_net(ip, vpn)
+            flags.append(W.F("login", f"{user}|{ip}", f"login of {user} from {ip}",
+                             f"login: {user} at the machine itself (a local console or desktop session, no network address) ({p[3][:16]})" if local
+                             else f"login: {user} from {ip}, another server of the constellation over its private network, first time for this account ({p[3][:16]})" if inside
+                             else f"login: {user} from {ip}, an address this account never used before ({p[3][:16]})",
+                             "you, at the keyboard of this machine" if local
+                             else "you or a session working from another of your servers (an ssh hop over the private network)" if inside
+                             else "you, from a network not seen before (a phone, travel, a new provider)", event=True,
                              look=[f"sudo last -w -i | grep -F {ip}", f"sudo journalctl -q _COMM=sshd --since -3d | grep -F {ip}"]))
     for l in (sh(a.cmd_auth, a) or "").splitlines():
         m = re.search(r"sudo\[?\d*\]?:\s+(\S+) : .*?COMMAND=(.*)$", l)
@@ -262,7 +288,7 @@ def digest(a, known_ips):
 def daily_mode(a):
     if a.daily != "auto":
         return a.daily
-    return "report" if os.path.exists(os.path.join(os.path.dirname(a.status), "daily-report.status")) else "send"
+    return "report" if W.report_runs(a) else "send"
 
 
 def publish(a, host, state, info, extra=None):
@@ -273,6 +299,7 @@ def publish(a, host, state, info, extra=None):
     if info is not None:
         d["info"] = info
     W.save(path, d, 0o600)
+    W.share(a, host, "account", d)
 
 
 def status(a, error):
@@ -358,7 +385,8 @@ def main():
                 vk = None
                 if any(r["status"] == "new" for r in open_):
                     vk = W.connect(a.bootstrap, a.valkey_cred)
-                    print(f"  ..   alert to {a.alert_site}: {W.announce(vk, a, 'Account watch', 'account-watch', host, script, new, ts, tail)}")
+                    ch = ("telegram",) if report else ("email", "telegram")
+                    print(f"  ..   alert to {a.alert_site}: {W.announce(vk, a, 'Account watch', 'account-watch', host, script, new, ts, tail, ch)}")
                 elif a.digest_always and not report:
                     vk = W.connect(a.bootstrap, a.valkey_cred)
                     e = W.send(vk, a.alert_site, a.env, "account watch", "account-watch", f"Account watch on {host}: nothing new", "\n".join(tail[1:]), 4)

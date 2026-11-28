@@ -60,4 +60,9 @@ shape a_nl; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$W/valkey_cli
 out=$(probe 2>&1) && rc=0 || rc=$?
 check "the control catches it" "$rc $(grep -c 'FAIL a_nl cannot read its own tag' <<<"$out" || true)" "1 1"
 
+al=$(python3 -I "$ROOT/scripts/tenant-probe-alert.py" 9 /r.json a_nl b_nl -- "a_nl -> {b_nl} comms write allowed" "b_nl -> {a_nl} comms write allowed" "a_nl store_list: x")
+check "the alert groups one failure across its sites" "$(grep -c '2 sites: a_nl, b_nl' <<<"$al")" 1
+check "and names what got through in words" "$(grep -c '^- reaching {another site} comms write allowed$' <<<"$al")" 1
+check "and says what the check is" "$(grep -c 'every attempt must be refused' <<<"$al")" 1
+
 (( fail )) && { echo "tenant-probe local: FAIL"; exit 1; } || echo "tenant-probe local: PASS"

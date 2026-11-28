@@ -348,6 +348,7 @@ def publish(a, host, state, info):
     W.save(path, {"host": host, "at": old.get("at", int(time.time())) if info is None else int(time.time()),
                   "findings": [r["text"] for r in W.live(state)], "items": W.items(state),
                   "info": old.get("info", []) if info is None else info}, 0o640)
+    W.share(a, host, "estate", W.load(path))
 
 
 def status(a, error):
@@ -408,7 +409,8 @@ def main():
         if a.accept == "all":
             print(f"  ..   accepted every open finding")
         try:
-            entry = W.announce(W.connect(a.bootstrap, a.valkey_cred), a, "Estate watch", "estate-watch", host, script, new, now) \
+            ch = ("telegram",) if W.report_runs(a) else ("email", "telegram")
+            entry = W.announce(W.connect(a.bootstrap, a.valkey_cred), a, "Estate watch", "estate-watch", host, script, new, now, (), ch) \
                 if not a.no_alert and a.alert_site and any(r["status"] == "new" for r in open_) else None
             if entry:
                 print(f"  ..   alert to {a.alert_site}: {entry}")

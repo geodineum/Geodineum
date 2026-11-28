@@ -190,6 +190,30 @@ def connect(bootstrap, cred):
     return VK(env.get("VALKEY_HOST", "127.0.0.1"), env.get("VALKEY_PORT", "47445"), "gnode_daemon", password)
 
 
+def namespace():
+    return os.environ.get("GNODE_TOPOLOGY_NAMESPACE") or "geodineum"
+
+
+def share(a, host, kind, data):
+    """The watch's results in ValKey, so the daily report on whichever node makes it carries them; a week, then gone."""
+    try:
+        connect(a.bootstrap, a.valkey_cred).call("SET", f"{{{namespace()}}}:watch:{host}:{kind}", json.dumps(data, sort_keys=True),
+                                                 "EX", 7 * 86400)
+    except (OSError, VKError) as e:
+        print(f"  ..   not shared with the daily report: {e}")
+
+
+def report_runs(a):
+    """The daily report carries the watches' lines: its status file on this node, or its mark in ValKey (any node)."""
+    status = getattr(a, "status", None)
+    if status and os.path.exists(os.path.join(os.path.dirname(status), "daily-report.status")):
+        return True
+    try:
+        return bool(connect(a.bootstrap, a.valkey_cred).call("EXISTS", f"{{{namespace()}}}:watch:report"))
+    except (AttributeError, OSError, VKError):
+        return False
+
+
 def send(vk, site, env, sender, source, subject, body, priority, channels=("email", "telegram"), markup=None):
     dispatch = {"channels": list(channels)}
     if markup:
@@ -222,8 +246,9 @@ def lines(rows, where=lambda r: ""):
     return "\n".join(f"{n}. {where(r)}{r['text']}\n   Most likely: {r['guess']}. [{r['id']}]" for n, r in rows)
 
 
-def announce(vk, a, label, source, host, script, state, now, tail=()):
-    """One message for this run's new findings, each with its two buttons. Marks them alerted once COMMS has it."""
+def announce(vk, a, label, source, host, script, state, now, tail=(), channels=("email", "telegram")):
+    """One message for this run's new findings, each with its two buttons. Marks them alerted once COMMS has it.
+    While the daily report runs, Telegram only: the buttons are there, and the morning mail lists what waits."""
     new = sorted((dict(r, id=i) for i, r in state.get("findings", {}).items() if r["status"] == "new"), key=lambda r: r["text"])
     if not new:
         return None
@@ -233,7 +258,7 @@ def announce(vk, a, label, source, host, script, state, now, tail=()):
     subject = f"{label} on {host}: {len(new)} new finding{'s' if len(new) != 1 else ''}"
     body = (lines(rows) + f"\n\nAnswer with the buttons. As root instead: sudo python3 -I {script} --accept <id> (or --reject <id>)"
             + "".join(f"\n{t}" for t in tail))
-    entry = send(vk, a.alert_site, a.env, label.lower(), source, subject, body, 2, markup=keyboard(rows))
+    entry = send(vk, a.alert_site, a.env, label.lower(), source, subject, body, 2, channels=channels, markup=keyboard(rows))
     batch = f"{source}-{now}-{secrets.token_hex(4)}"
     for r in new:
         state["findings"][r["id"]].update(status="alerted", alerted=now, batch=batch, n=r["n"])

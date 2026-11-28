@@ -99,6 +99,29 @@ mkdir -p "$D/jobs"; has "auto: the digest goes with alerts while no daily report
 touch "$D/jobs/daily-report.status"; has "auto: the daily report carries it once its status file is there" "report" "$(mode auto)"
 has "an explicit setting wins" "send" "$(mode send)"
 
+echo "root     pts/7        0.0.0.0          $NOW   still logged in" >> "$D/last.out"; o=$(go)
+none "a terminal opened inside a session (sudo's own, tmux) is not a login to answer" "$o"
+printf '#!/bin/bash\necho "5: wg-geodineum    inet 10.66.0.3/24 scope global wg-geodineum"\n' > "$D/bin/vpn"; chmod +x "$D/bin/vpn"
+echo "op       pts/2        10.66.0.1        $NOW   still logged in" >> "$D/last.out"; o=$(go --cmd-vpn "$D/bin/vpn")
+has "a login from another server over the private network says so" "login: op from 10.66.0.1, another server of the constellation over its private network" "$o"
+go --accept >/dev/null
+fake() { python3 -I -B -c 'import importlib.util,json,sys,types
+sys.path.insert(0, sys.argv[1]); import watch_findings as W
+calls = []
+class V:
+    def call(self, *a):
+        calls.append(a); return 1 if a[0] == "EXISTS" else "1-0"
+W.connect = lambda b, c: V()
+a = types.SimpleNamespace(bootstrap="b", valkey_cred="c", status="/nonexistent/x.status", alert_site="geodineum", env="production")
+'"$1"'
+print(json.dumps(calls, default=str))' "$HERE/scripts"; }
+o=$(fake 'W.share(a, "squad", "account", {"logins": {}})')
+has "the digest is shared in ValKey for the report on another node" '["SET", "{geodineum}:watch:squad:account"' "$o"
+has "for a week" '"EX", 604800' "$o"
+has "the report's mark in ValKey says the report runs" "True" "$(fake 'print(W.report_runs(a))' | head -1)"
+o=$(fake 'W.announce(V(), a, "Account watch", "account-watch", "squad", "x.py", {"findings": {"f1": {"status": "new", "text": "t", "name": "n", "guess": "g"}}}, 1, (), ("telegram",))')
+has "while the report runs a finding goes to Telegram only, with its buttons" '\"channels\": [\"telegram\"], \"reply_markup\"' "$o"
+
 echo "-- one finding at a time"
 printf 'exec cat "%s/docker.out"\n' "$D" > "$D/bin/docker"; go --accept >/dev/null
 rec() { python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); r=[dict(v,id=k) for k,v in s.get("findings",{}).items() if sys.argv[2] in v["text"]]; print(r[0].get(sys.argv[3]) if r else "none")' "$D/st/state.json" "$1" "$2"; }

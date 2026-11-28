@@ -15,6 +15,7 @@ echo "== on $(hostname -s): [tenant-probe] $( ((APPLY)) && echo APPLY || echo 'P
 bash -n "$HERE/tenant-probe.sh"; bash -n "$HERE/../lib/site-pool.sh"
 run install -d -m 0755 "$LIB"
 run install -m 0750 -o root -g root "$HERE/tenant-probe.sh" "$LIB/tenant-probe.sh"
+run install -m 0750 -o root -g root "$HERE/tenant-probe-alert.py" "$LIB/tenant-probe-alert.py"
 run install -m 0640 -o root -g root "$HERE/../lib/site-pool.sh" "$LIB/tenant-probe.lib.sh"
 run install -d -m 0750 -o root -g root /var/lib/geodineum/tenant-probe
 if (( APPLY )); then printf 'TENANT_PROBE_ALERT_SITE=%s\n' "$ALERT_SITE" > "$ENVF"; chmod 0640 "$ENVF"; else echo "   WOULD write $ENVF: TENANT_PROBE_ALERT_SITE=$ALERT_SITE"; fi
