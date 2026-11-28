@@ -800,6 +800,7 @@ geodeploy_fix_binaries() {
     while IFS= read -r -d '' bin_path; do
         if [[ "$(head -c 4 "$bin_path" 2>/dev/null)" == $'\x7fELF' ]]; then
             chmod 750 "$bin_path" 2>/dev/null
+            _gd_own "$bin_path" "$(stat -c %U "$bin_path")" "$(stat -c %G "$repo_dir")"
         fi
     done < <(find "$repo_dir" -type f -path '*/target/release/*' \
         -not -path '*/deps/*' -not -path '*/build/*' \
@@ -1452,6 +1453,7 @@ for e in d.get('pro', []):
     if [[ -f "$pending" ]]; then
         geodeploy_pro_rebuild_daemon "$pending" || failed=1
     fi
+    geodeploy_fix_daemon_binary
     if (( lua_changed )); then
         geodeploy_action_lua_reload "pro/gNode"
     fi
@@ -1459,6 +1461,16 @@ for e in d.get('pro', []):
         geodeploy_action_opcache_clear "pro/gCore"
     fi
     return "$failed"
+}
+
+# The daemon binary carries the gNode checkout's group (a root build writes root:root, which gnode cannot run).
+geodeploy_fix_daemon_binary() {
+    local gnode_dir="${GEODINEUM_ROOT}/gNode"
+    local bin="${gnode_dir}/daemon/target/release/gnode-daemon"
+    [[ -f "$bin" && -d "$gnode_dir" ]] || return 0
+    _gd_own "$bin" "$(stat -c %U "$bin")" "$(stat -c %G "$gnode_dir")"
+    _gd_mode "$bin" 0750
+    _gd_mode "$(dirname "$bin")" 2750
 }
 
 # build.rs drops an unverified extension, so rebuild only when all verify; a failure retries on a new commit.
