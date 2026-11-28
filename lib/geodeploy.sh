@@ -740,7 +740,7 @@ geodeploy_fix_perms() {
     local group="${3:-${_GD_GROUP}}"
 
     # A missing group makes the chown below silently no-op.
-    getent group "$group" >/dev/null 2>&1 || _gd_priv /usr/bin/groupadd --system "$group" 2>/dev/null || true
+    getent group "$group" >/dev/null 2>&1 || _gd_priv /usr/sbin/groupadd --system "$group" 2>/dev/null || true
 
     if ! _gd_priv /usr/bin/chown -R "${owner}:${group}" "$repo_dir" 2>/dev/null; then
         geodeploy_log "PERMS WARNING: chown -R ${owner}:${group} ${repo_dir} failed. Tree NOT converged."
@@ -848,19 +848,26 @@ geodeploy_fix_gnode_dirs() {
 
 # Restart consumers only when a member was added: groups are fixed at process start.
 geodeploy_ensure_code_members() {
-    local changed=0 u fpm
+    local u fpm added=""
     getent group geodineum-code >/dev/null 2>&1 \
-        || { _gd_priv /usr/bin/groupadd --system geodineum-code 2>/dev/null && changed=1; }
+        || _gd_priv /usr/sbin/groupadd --system geodineum-code 2>/dev/null || true
+    # Consumers of the shared framework source. Add gshield/gsignals here when
+    # they deploy as gCore-linking services — keep in lockstep with
+    # validate-geodineum-config.sh::check_source_readable CONSUMERS.
     for u in www-data geodine; do
         id "$u" >/dev/null 2>&1 || continue
         id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -cx geodineum-code >/dev/null && continue
-        _gd_priv /usr/bin/usermod -aG geodineum-code "$u" 2>/dev/null && changed=1
+        _gd_priv /usr/sbin/usermod -aG geodineum-code "$u" 2>/dev/null && added+=" $u"
     done
-    [[ $changed -eq 0 ]] && return 0
-    for fpm in $(geodeploy_fpm_units); do _gd_priv /usr/bin/systemctl reload "$fpm" 2>/dev/null || true; done
-    _gd_priv /usr/bin/systemctl restart apache2 2>/dev/null || true
-    if id geodine >/dev/null 2>&1 && systemctl list-unit-files geodine.service >/dev/null 2>&1; then
-        _gd_priv /usr/bin/systemctl restart geodine.service 2>/dev/null || true
+    [[ -n "$added" ]] || return 0
+    geodeploy_log "ensure_code_members: joined geodineum-code:${added}"
+    # Groups are read at process start: restart only the consumer that joined, and only if it runs.
+    if [[ " $added " == *" www-data "* ]]; then
+        for fpm in $(geodeploy_fpm_units); do _gd_priv /usr/bin/systemctl reload "$fpm" 2>/dev/null || true; done
+        _gd_priv /usr/bin/systemctl try-restart apache2 2>/dev/null || true
+    fi
+    if [[ " $added " == *" geodine "* ]]; then
+        _gd_priv /usr/bin/systemctl try-restart geodine.service 2>/dev/null || true
     fi
 }
 
@@ -868,7 +875,7 @@ geodeploy_ensure_code_members() {
 geodeploy_ensure_dash_members() {
     local changed=0 u fpm
     getent group geodineum-dash >/dev/null 2>&1 \
-        || { _gd_priv /usr/bin/groupadd --system geodineum-dash 2>/dev/null && changed=1; }
+        || { _gd_priv /usr/sbin/groupadd --system geodineum-dash 2>/dev/null && changed=1; }
     # A site's pool user joins only when its record says DASH="1"; the deploy user only when it is a login (an operator).
     local du="${GEODEPLOY_DEPLOY_USER:-}"
     case "$(getent passwd "$du" 2>/dev/null | cut -d: -f7)" in */nologin|*/false) du="" ;; esac
@@ -876,7 +883,7 @@ geodeploy_ensure_dash_members() {
         [[ -n "$u" ]] || continue
         id "$u" >/dev/null 2>&1 || continue
         id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -cx geodineum-dash >/dev/null && continue
-        _gd_priv /usr/bin/usermod -aG geodineum-dash "$u" 2>/dev/null && changed=1
+        _gd_priv /usr/sbin/usermod -aG geodineum-dash "$u" 2>/dev/null && changed=1
     done
     [[ $changed -eq 0 ]] && return 0
     geodeploy_log "ensure_dash_members: geodineum-dash membership changed → reloading PHP-FPM"
