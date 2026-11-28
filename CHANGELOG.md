@@ -28,3 +28,63 @@ All notable changes to this project are documented here. The format follows Keep
 ### Fixed
 
 - A failed install removes the repositories it cloned.
+
+## [0.1.4] — 2026-08-26
+
+### Changed
+
+- `geodineum --version` reports the release.
+
+### Fixed
+
+- The visitors verb no longer reads an authentication error as a site name.
+- Every client keeps its `&<site>:events:invalidate` channel grant.
+
+## [0.1.3] — 2026-08-13
+
+### Added
+
+- `geodineum credential add`, the `visitors` verb with a generalized cookieless beacon, and the `mail records` verb with the mail-stack setup script.
+- Service-taxonomy onboarding: interview, requirement matrix and one manifest schema.
+
+### Fixed
+
+- Registry probe authentication, the `credentials/` subdirectory, and the symlink log message.
+
+## [0.1.2] — 2026-08-01
+
+### Added
+
+- `CONTRACTS/`: node onboarding, service onboarding, access grants and heartbeat contracts, with agent twins.
+- A service-manifest policy and schema.
+
+### Changed
+
+- Node identity is the short hostname, never a role.
+- COMMS gets a least-privilege ValKey grant, including its heartbeat write.
+- The deploy permission pass names what drifted, asserts only that, and asserts the COMMS signing keys at their real locations.
+
+### Fixed
+
+- A component can read its own environment file; an unreadable one no longer looks absent.
+- `harden_wp` path exclusions with a trailing slash.
+
+## [0.1.1] — 2026-07-24
+
+### Added
+
+- `geodineum node expose`: guided exposure of a node's work classes.
+- The `compute` install tier, for a node that never faces the internet.
+
+### Changed
+
+- The daemon-tier ACL is defined once; per-node identity arrives with the join bundle.
+- The daemon tier is denied `FUNCTION FLUSH` and `FUNCTION RESTORE`.
+
+### Fixed
+
+- The node's receipt signing key is exempt from the group-read sweep.
+
+## [0.1.0] — 2026-07-14
+
+First public release of the Chapter 1 installer.

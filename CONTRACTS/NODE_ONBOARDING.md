@@ -166,8 +166,8 @@ sudo geodineum node expose remove gpu_compute    # remove one (never leaves it e
 ```
 
 Built-in exposures: `general` (default work), `inference`, `gpu_compute`, `all`.
-Custom hints are allowed but need a routing config (`daemon/config/nodes/<hint>.yaml`
-on the master), or the daemon treats them as matching nothing. Exposure is
+Custom hints are allowed but need a routing config (`<hint>.yaml` in
+`/etc/geodineum/components/gnode-daemon/nodes/` on the master), or the daemon treats them as matching nothing. Exposure is
 written to `daemon.env` (`GNODE_NODE_TYPE`) and takes effect on the next restart:
 
 ```bash

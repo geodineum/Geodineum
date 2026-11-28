@@ -16,10 +16,16 @@ notify   one COMMS message to the operator channel (resolve: GEODINEUM_GRANTS_SI
          COMMS drops those), carrying Telegram Approve/Deny buttons via
          dispatch.reply_markup
 decide   CLI: grants approve|deny <id>   (master; admin cred)
-         Telegram: button press → {COMMS_INBOUND_SITE}:gnode:comms:inbound:{env}
+         Telegram: button press → {COMMS_INBOUND_SITE}:gnode:comms:inbound:production
          → grants watch applies it
-timeout  auto-DENY after ttl (default 72 h), notified
+timeout  auto-DENY after ttl (default 72 h, GEODINEUM_GRANTS_TTL_HOURS), notified
 ```
+
+Other subcommands: `grants pending` lists requests with their state; `grants show <svc>`;
+`grants revoke <id>`; `grants sweep` auto-denies expired requests (unit
+`geodineum-grants-sweep.timer`, hourly); `grants watch [--once]` consumes the
+button presses (unit `geodineum-grants-watch.service`). The notification and the
+inbound stream use the literal environment `production`, not the service's.
 
 ## Invariants — each earned by a live failure
 
@@ -52,4 +58,5 @@ ledger beside the effective ACL.
 ## Keys
 
 `{ns}:gnode:grants:requests` · `{ns}:gnode:grants:ledger` (append-only) ·
-inbound presses on `{COMMS_INBOUND_SITE}:gnode:comms:inbound:{env}`.
+inbound presses on `{COMMS_INBOUND_SITE}:gnode:comms:inbound:production`; the
+operator alert on `{<notify site>}:gnode:comms:production`.

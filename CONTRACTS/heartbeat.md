@@ -15,7 +15,7 @@ is no deregistration step, only expiry.
 |---|---|---|
 | `topology_ns` | `geodineum` unless overridden | Brace-literal hash tag |
 | `gnode` | **literal** | Never built from a configurable prefix — one env override would diverge a writer from every reader |
-| `env` | DTAP environment (`production`, `testing`, …) | The component's own resolved environment |
+| `env` | DTAP environment (`production`, `testing`, …) or `all` | The component's own resolved environment; `gnode-daemon` writes `all` unless pinned, so readers try the resolved env, `production`, then `all` |
 | `component` | stable component name | `gnode-daemon`, `comms`, `gschedule`, `gflow` |
 | `node` | the node's declared id | See below |
 
@@ -24,6 +24,9 @@ Value — JSON, self-describing when found detached from its key:
 ```json
 {"ts": 1753900000, "pid": 1234, "comp": "comms", "node": "node1"}
 ```
+
+The generic Bash writer sends `{"ts", "comp", "node", "probe"}` (no `pid`; `probe`
+is the probe kind). Readers judge by `ts` only.
 
 Write: `SETEX <key> 120 <value>`, refreshed ~every 60s. TTL is twice the
 cadence: one missed refresh survives, two reads as down.
@@ -53,7 +56,9 @@ key, and one dead daemon would hide behind another node's fresh `ts`.
 1. Node list: one `HGETALL {<ns>}:gnode:constellation:entities` — the
    registry every daemon re-asserts at startup. No `SCAN`.
 2. Per component × env × node: direct `GET` on the key above.
-3. Staleness is judged by `ts` (≤75 s = up), not by key presence alone.
+3. Staleness is judged by `ts`, not by key presence alone: the gCore reader and the
+   constellation worker call ≤75 s up; `geodineum status` prints `(stale)` for an
+   age of 120 s or more.
 
 READ: the per-site ACL grant `~{geodineum}:gnode:*` covers both the
 registry read and every heartbeat key.
@@ -67,7 +72,7 @@ via onboarding's `~{<ns>}:gnode:*`; geodineum_comms gets it explicitly
 
 | Field | Writer | Meaning |
 |---|---|---|
-| `ts`, `pid`, `comp`, `node` | all | the base contract |
+| `ts`, `comp`, `node` (and `pid`) | all (`pid` from every writer but the Bash one) | the base contract |
 | `la1`, `cores`, `mem_used_mb`, `mem_total_mb` | **gnode-daemon only** | node resources from /proc — the daemon is the node's authority, and ONE component per node reporting hardware keeps the numbers from disagreeing |
 
 Consumers: `geodineum status` (operator table + `--json`) and the daemon's

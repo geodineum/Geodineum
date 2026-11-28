@@ -12,9 +12,11 @@ so it can be reviewed and reasoned about.
    of read, to exactly the identities that need it. Reading shared *source code*
    and reading *credentials* are always different groups — they are never
    conflated, so a grant of one can never imply the other.
-2. **Credentials are root-owned, group-readable, never group-writable.** A
-   credential file is `root:<group>` mode `0640`. The runtime user reads it
-   through its group but cannot modify or replace it.
+2. **Credentials are group-readable and never group-writable, except the
+   daemon's own.** Site, service and COMMS credentials are `root:<group>` mode
+   `0640`: the runtime user reads them through its group but cannot modify or
+   replace them. The daemon/admin password is the exception: it is owned by the
+   daemon's runtime user, mode `0600`.
 3. **Least privilege by default; the web user is contained.** The web server
    user (`www-data`) can read what it must serve and its own sites' credentials —
    and nothing else. It is a member of no service-credential group and no
@@ -30,9 +32,10 @@ so it can be reviewed and reasoned about.
 
 | Credential | Owner:group | Mode | Who can read |
 |---|---|---|---|
-| Daemon / admin backend password | `root:` daemon group | `0600` | the daemon only |
-| Per-site web credential | `root:` (web-cred group) | `0640` | the web user, via group |
-| Per-service credential | `root:<service>` | `0640` | that one service, via a single-member group |
+| Daemon / admin backend password | `gnode:gnode` | `0600` | the daemon only |
+| COMMS credentials | `root:geodineum-comms` | `0640` | COMMS, via group |
+| Per-site web credential | `root:geodineum-web` | `0640` | the web user, via group |
+| Per-service credential | `root:<group>` per its `.owner` sidecar | `0640` | `app`, `daemon` and `scheduled` services: their own single-member group; `gcore-service` and `custom`: the `geodineum` group |
 
 Each credential carries a sibling ownership descriptor that the deployment layer
 treats as the source of truth, so a deploy can never silently re-own a service
@@ -43,9 +46,13 @@ traversal but not listing.
 
 The ValKey backend uses per-identity ACL users with scoped command grants.
 Dangerous capabilities are denied to client identities — there is no access to
-debugging commands (which can crash the server), no unbounded key-scanning, and
+debugging commands (which can crash the server), and
 connection-management is limited to a client's own handshake and observability.
 Each component authenticates as its own ACL user.
+
+Key scanning (`SCAN`) is withheld from services unless their manifest declares
+`keyspace_scan: true`. A site keeps it by default, because gCore lists the
+site's own cache keys through it; `keyspace_scan: false` removes it.
 
 ## Shared source and the web tier
 
@@ -77,6 +84,9 @@ compromised web process.
   `sudo geodineum site pool <site_id> apply` moves a site onto its own PHP-FPM
   pool and Unix user; until then, treat co-hosted sites as a shared trust
   boundary.
+
+- `SCAN` lists key names across every tenant, since key patterns hide values but
+  not names. Sites keep it by default; removing it from sites is planned work.
 
 ## Reporting a vulnerability
 

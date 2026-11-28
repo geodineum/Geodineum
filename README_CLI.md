@@ -1,6 +1,6 @@
 # Geodineum CLI Reference
 
-**Version 0.2.0** | Single ecosystem manager for service registration, configuration, and topology.
+Single ecosystem manager for service registration, configuration, and topology.
 
 ```
 geodineum <command> [subcommand] [options]
@@ -61,8 +61,8 @@ confirmation applies only those parts, through the same rows as NEW. An app's
 heartbeat probes its port unless `--probe` names a URL.
 
 Registering again is the same command: a changed manifest recomposes its grants
-(grants approved through `geodineum grants` are dropped by that and must be
-requested again). `--owner`, `--mail-domain` and `--form` work with NEW only.
+(grants approved through `geodineum grants` are replayed by it; `grants revoke`
+takes one out at the next regrant). `--owner`, `--mail-domain` and `--form` work with NEW only.
 Everything registration creates on the host is recorded in
 `/etc/geodineum/registrations/<id>.tsv`, which is what `geodineum deregister`
 undoes. A service that runs on another node: `--node <name>` on the master writes
@@ -372,12 +372,13 @@ geodineum logs --service gcore -n 100
 ### `install` — Install ecosystem components
 
 ```bash
-sudo geodineum install [--profile minimal|standard]
+sudo geodineum install [--profile minimal|standard|compute]
 ```
 
-Delegates to `install.sh` (10-phase installer). Profiles:
+Delegates to `install.sh` (the phased installer). Profiles:
 - **minimal** — gNode-Client, gCore, gTemplate
 - **standard** — minimal + gNode daemon, gCube, Geodineum-COMMS, Geodineum-BAK
+- **compute** — gNode daemon only
 
 ---
 

@@ -21,7 +21,7 @@ MASTER-ONLY holds: ValKey admin cred, ACL/peer minting, function-library writes,
   10.66.0.1:47445. Worker daemon Wants= (not Requires=) valkey unit ⇒ restartable without it.
 DELEGATED SERVICE: master `geodineum register <n> --new T --env E --node <worker>`
   (mint + composed grants + hand-off print) → worker `geodineum credential add
-  --service <n> --auth <printed> --group <printed>`. Taxonomy: [[SERVICE_ONBOARDING]].
+  --service <n> --auth-file ~/<n>.credential --group <printed>`. Taxonomy: [[SERVICE_ONBOARDING]].
 INTERMITTENT NODES ARE FIRST-CLASS: reclaim on every node, exposure-gated claim,
   bounded consumers, DELCONSUMER-self on graceful stop. Node loss = throughput cost, never
   correctness. EXPOSURE (willingness, _gh-matched) gates delivery, independent of capability.
@@ -39,7 +39,7 @@ NODE-ID: unique per node = consumer name in shared groups. TWO daemons sharing a
   on join, `master` standalone. Never reuse `master`.
 EXPOSURE: GNODE_NODE_TYPE in daemon.env = comma set; daemon processes an entry if ANY member
   covers its _gh hint. Built-in: general|inference|gpu_compute|all. Custom hint needs
-  daemon/config/nodes/<hint>.yaml on master else matches NOTHING. Manage: geodineum node
+  <hint>.yaml in /etc/geodineum/components/gnode-daemon/nodes/ on master else matches NOTHING. Manage: geodineum node
   show | node expose <set> | node expose add|remove <hint> (wraps node-exposure.sh).
   Effect on next `systemctl restart gnode-daemon`. remove never leaves it empty (→general).
 BUNDLE (master `node add <name> <ip:port> [--tier t]`; the first one sets up the mesh): mints
@@ -93,7 +93,7 @@ SHARED-NODE-ID: two daemons with the same id contend over one PEL, never load-ba
   silent throughput loss. Always a unique id (hostname-s default); never reuse `master`.
 EXPAND-ON-LIVE-MEMBER: re-running expand to reissue a credential appends a 2nd [Peer],
   allocates a fresh VPN IP, strands the old peer. Use mint-node-identity.sh instead.
-CUSTOM-HINT-NO-ROUTING: exposing to a hint with no daemon/config/nodes/<hint>.yaml on the
+CUSTOM-HINT-NO-ROUTING: exposing to a hint with no <hint>.yaml in /etc/geodineum/components/gnode-daemon/nodes/ on the
   master ⇒ matches NOTHING, node silently idle. Warned by node-exposure.sh, not blocked.
 WORKER-REQUIRES-VALKEY: a hard Requires=valkey-gnode on a worker (no local unit) makes the
   daemon un-restartable ("Unit not found"). The unit ships Wants=, and the worker rewrite

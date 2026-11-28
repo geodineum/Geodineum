@@ -68,7 +68,7 @@ recompile. Run `geodineum --help` for the resolved command set.
   the project's private Ed25519 author key and verified against the public key
   embedded in the daemon. Operators decide the policy with one variable:
   `GNODE_SIGNED_EXT_ONLY=1` loads only officially-signed extensions (the
-  production default); leave it off to run your own unsigned extensions during
+  installer's default); leave it off to run your own unsigned extensions during
   development or self-hosting.
 
 ## Contract
@@ -85,7 +85,7 @@ Read **[`CONTRACTS/SERVICE_ONBOARDING.md`](CONTRACTS/SERVICE_ONBOARDING.md)**: o
 document from registration to proof, for a website, an app, a daemon or a service
 composed from ones already registered. Its twin
 **[`SERVICE_ONBOARDING.scn.md`](CONTRACTS/SERVICE_ONBOARDING.scn.md)** carries the
-same rules at a third of the length, for agents. The entry point is
+same rules in compressed form, for agents. The entry point is
 `sudo geodineum register`; it writes the service's place in the mesh (identity,
 grants, reach) to `.geodineum/gnode_services.yaml`. A component the orchestrator
 deploys also carries a `geodeploy.yaml`.
@@ -113,7 +113,7 @@ steps. Copy `services/hello-world/` and validate it with `geodineum validate`.
 
 ## Limits worth knowing
 
-- **Multi-node replica tier is experimental**: headless and full nodes are
+- **Multi-node replica tier is experimental**: web, full and compute nodes are
   supported; a local read/write-split ValKey replica is not.
 - **No `config.defaults` seeding**: the orchestrator does not NX-seed a
   manifest's config defaults at install time.

@@ -164,6 +164,7 @@ A daemon (shape 3.3) has its own system user and process. A headless app
 sudo geodineum register myservice --new daemon --env production --yes
 sudo geodineum register myapp --new app --port 8090 --env production --yes      # shape app
 sudo geodineum register nightly --new scheduled --schedule daily --env production --yes
+sudo geodineum register mytool --new gcore-service --env production --yes       # a PHP service on gCore
 
 # an existing service: scan, report, add what it lacks
 sudo geodineum register /srv/myservice --env production
@@ -221,6 +222,10 @@ Probe kinds: `unit:<systemd unit>`, `tcp:<host>:<port>`, `http:<url>`,
 heartbeat, no health. The component name given to the wrapper must equal the
 manifest's `heartbeat:` (default: the service id).
 
+The same result in one command from a checkout of the service:
+`sudo geodineum register /srv/billing --probe unit:billing --env production`
+(INTEGRATE: identity, topology entity and the probe-gated heartbeat).
+
 Check and deregister as in section 5.
 
 ## 8. Verify
@@ -233,6 +238,7 @@ Check and deregister as in section 5.
 | What the sampler measured | `sudo geodineum topology load [id]` |
 | Is the topology internally consistent | `sudo geodineum topology verify` |
 | Constellation counters | `sudo geodineum topology stats` |
+| Registered sites | `sudo geodineum topology sites` |
 
 ## 9. Refusals and what they mean
 
@@ -248,7 +254,7 @@ Check and deregister as in section 5.
 | `constellation <c> is not served by this daemon` | The manifest names a constellation this daemon does not serve; fix `gnode.constellation` or serve it. |
 | `ValKey URL carries no credential` | A daemon subcommand was run without `VALKEY_USER` and `GNODE_REDIS_AUTH_FILE`; use the CLI verbs, which supply them. |
 | `cannot read admin credential ... run with sudo` | The topology verbs read a root-only credential. |
-| `no placement` (on a relay) | The target is a site; sites have no reader and are never relay targets. |
+| `'<id>' has no healthy active placement: <err>` (on a relay) | The target has no healthy placement; a site has no reader and is never a relay target. |
 
 ## 10. Where each thing is written
 

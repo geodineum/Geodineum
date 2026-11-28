@@ -37,9 +37,10 @@ DAEMON    register  sudo geodineum register <n> --new daemon|gcore-service|sched
 APP       register  sudo geodineum register <n> --new app --port <p> --env <e>   (shape app; placed by its heartbeat)
 EXISTING  register  sudo geodineum register <path> --env <e>   (INTEGRATE: scan → report → only the missing rows)
 REPAIR    primitive sudo geodineum topology register service <id> [profile] [--manifest <path>] [--on <node>]  (one entity by hand; never the route)
-NON-GEO   register  sudo geodineum register <path> --probe unit:<u>|tcp:<h>:<p>|http:<url>|pid:<file>|cmd:</abs> --env <e>
+NON-GEO   register  (also: register <n> --new custom --env <e> --yes, then scripts/heartbeat/install-heartbeat.sh <n> --probe <p> --apply)
+          sudo geodineum register <path> --probe unit:<u>|tcp:<h>:<p>|http:<url>|pid:<file>|cmd:</abs> --env <e>
                     (INTEGRATE: identity + topology + the probe-gated heartbeat; the probe is the proof)
-CHECK     sudo geodineum topology [all|show <id>|load [id]|verify|stats] · sudo geodineum status [--json] · sudo geodineum status <id>
+CHECK     sudo geodineum topology [all|show <id>|sites|load [id]|verify|stats] · sudo geodineum status [--json] · sudo geodineum status <id>
 DEREG     sudo geodineum deregister <id> [--purge-data] [--keep-acl] [--dry-run]   (THE route: intent, entity+placements in its own
           constellation, keys, identity, then the host ledger newest-first; data only with --purge-data; residue check last)
           sudo geodineum topology deregister <id>         (primitive: the topology entity only)
@@ -59,7 +60,7 @@ capabilities by number are not axes             → legacy numeric manifest; dec
 constellation <c> is not served by this daemon  → gnode.constellation names a constellation this daemon does not serve
 ValKey URL carries no credential                → daemon subcommand run bare; use the CLI verbs
 cannot read admin credential … run with sudo    → topology verbs read a root-only credential
-no placement (relay)                            → target is a site; sites are never relay targets
+'<id>' has no healthy active placement: <err> (relay) → no healthy placement; a site is never a relay target
 reach verdicts: undeclared | layer | env | label:<l> | deny
 ```
 
