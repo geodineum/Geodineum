@@ -31,7 +31,8 @@ done
 PW_FILE="/etc/geodineum/credentials/valkey.password"
 [[ -r "$PW_FILE" ]] || { err "cannot read $PW_FILE"; exit 1; }
 PW="$(cat "$PW_FILE")"
-vk(){ valkey-cli -p "$PORT" -a "$PW" --no-auth-warning "$@" 2>/dev/null; }
+# In the environment, never argv (-a): /proc/<pid>/cmdline is readable by every local user.
+vk(){ REDISCLI_AUTH="$PW" valkey-cli -p "$PORT" --no-auth-warning "$@" 2>/dev/null; }
 
 ENVS=(production staging development test acceptance)
 [[ -n "$ONLY_ENV" ]] && ENVS=("$ONLY_ENV")

@@ -119,12 +119,13 @@ __geodineum_valkey_cli() {
         valkey_daemon.password) user_arg=(--user gnode_daemon) ;;
         # admin password: default user; no --user flag
     esac
-    valkey-cli \
+    # The password goes in the environment (/proc/<pid>/environ is the owner's
+    # alone), never in argv (-a), which any local user reads in /proc/<pid>/cmdline.
+    REDISCLI_AUTH="$(<"$pwfile")" valkey-cli \
         -h "$VALKEY_HOST" \
         -p "$VALKEY_PORT" \
         "${user_arg[@]}" \
         --no-auth-warning \
-        -a "$(cat "$pwfile")" \
         "$@"
 }
 

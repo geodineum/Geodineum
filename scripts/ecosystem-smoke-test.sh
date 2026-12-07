@@ -44,9 +44,10 @@ COMMS_PW="$(read_cred "$CREDS/valkey_comms.password")"
 
 # auth helpers — each returns valkey-cli output, never throws
 vk_admin(){  REDISCLI_AUTH="$ADMIN_PW"  valkey-cli -p "$PORT" "$@" 2>&1; }
-vk_daemon(){ valkey-cli -p "$PORT" --user gnode_daemon --pass "$DAEMON_PW" --no-auth-warning "$@" 2>&1; }
+# Passwords in the environment, never argv (--pass): /proc/<pid>/cmdline is readable by every local user.
+vk_daemon(){ REDISCLI_AUTH="$DAEMON_PW" valkey-cli -p "$PORT" --user gnode_daemon --no-auth-warning "$@" 2>&1; }
 vk_client(){ local site="$1" pw="$2"; shift 2;
-  valkey-cli -p "$PORT" --user "gnode_client_${site}" --pass "$pw" --no-auth-warning "$@" 2>&1; }
+  REDISCLI_AUTH="$pw" valkey-cli -p "$PORT" --user "gnode_client_${site}" --no-auth-warning "$@" 2>&1; }
 
 gen_id(){ if command -v uuidgen >/dev/null; then uuidgen|tr -d '-'; \
   elif [[ -r /proc/sys/kernel/random/uuid ]]; then cat /proc/sys/kernel/random/uuid|tr -d '-'; \
@@ -61,7 +62,7 @@ echo "============================================================"
 hdr "L0  ValKey connectivity + ACL auth"
 [[ -n "$ADMIN_PW" ]] && { [[ "$(vk_admin PING)" == "PONG" ]] && ok "admin (default user) PING" || no "admin PING: $(vk_admin PING)"; } || no "admin password unreadable at $CREDS/valkey.password"
 [[ -n "$DAEMON_PW" ]] && { [[ "$(vk_daemon PING)" == "PONG" ]] && ok "gnode_daemon PING" || no "gnode_daemon PING: $(vk_daemon PING)"; } || no "daemon password unreadable"
-[[ -n "$COMMS_PW" ]] && { out="$(valkey-cli -p "$PORT" --user geodineum_comms --pass "$COMMS_PW" --no-auth-warning PING 2>&1)"; [[ "$out" == "PONG" ]] && ok "geodineum_comms PING" || no "geodineum_comms PING: $out"; } || wn "comms password unreadable (COMMS may not be installed)"
+[[ -n "$COMMS_PW" ]] && { out="$(REDISCLI_AUTH="$COMMS_PW" valkey-cli -p "$PORT" --user geodineum_comms --no-auth-warning PING 2>&1)"; [[ "$out" == "PONG" ]] && ok "geodineum_comms PING" || no "geodineum_comms PING: $out"; } || wn "comms password unreadable (COMMS may not be installed)"
 
 # discover per-site client keys
 hdr "L0  per-site client keys connect"

@@ -2137,7 +2137,15 @@ ensure_valkey_admin_password_set() {
     fi
 
     if grep -qE '^[[:space:]]*requirepass[[:space:]]' "$conf_file"; then
-        sed -i "s|^[[:space:]]*requirepass[[:space:]].*|requirepass ${password}|" "$conf_file"
+        # Rewritten in the shell, not with sed: as a sed expression the password sat in
+        # sed's argv, readable by any local user in /proc/<pid>/cmdline. Writing back
+        # through the same inode keeps the file's owner and mode.
+        local _line _conf=""
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            [[ "$_line" =~ ^[[:space:]]*requirepass[[:space:]] ]] && _line="requirepass ${password}"
+            _conf+="${_line}"$'\n'
+        done < "$conf_file"
+        printf '%s' "$_conf" > "$conf_file"
         log_detail "ValKey requirepass updated in ${conf_file}"
     else
         printf '\n# Admin password (Geodineum Phase 4)\nrequirepass %s\n' \
@@ -2439,6 +2447,12 @@ valkey_admin_ok() {
     return 1
 }
 
+# The ACL form of a password: '#' and its SHA-256. ACL SETUSER takes it in place
+# of '>plaintext', so the plaintext never sits in valkey-cli's argv, which any
+# local user can read in /proc/<pid>/cmdline (/proc has no hidepid). printf is a
+# builtin: the password reaches sha256sum on stdin, never as an argument.
+valkey_pass_hash() { printf '#%s' "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)"; }
+
 # The daemon's own ValKey user (gnode_daemon), distinct from admin; re-runs reuse its password.
 provision_daemon_acl() {
     local cred_dir="${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}"
@@ -2490,7 +2504,7 @@ provision_daemon_acl() {
 
     if ! valkey_admin_ok "$admin_pwfile" "$valkey_port" \
         ACL SETUSER gnode_daemon \
-        resetpass ">${password}" \
+        resetpass "$(valkey_pass_hash "$password")" \
         "${acl_daemon_tier[@]}"; then
         log_warning "ACL SETUSER gnode_daemon failed"
         log_info "Retry: sudo REDISCLI_AUTH=\"\$(cat ${admin_pwfile})\" valkey-cli -p ${valkey_port} ACL LIST"
@@ -2547,7 +2561,7 @@ provision_replica_acl() {
     if ! valkey_admin_ok "$admin_pwfile" "$valkey_port" \
         ACL SETUSER gnode_replica \
         on \
-        resetpass ">${password}" \
+        resetpass "$(valkey_pass_hash "$password")" \
         resetkeys \
         resetchannels \
         nocommands \
@@ -2636,7 +2650,7 @@ provision_comms_acl() {
     if ! REDISCLI_AUTH="$(cat "$admin_pwfile")" valkey-cli -p "$valkey_port" \
         ACL SETUSER geodineum_comms \
         on \
-        resetpass ">${password}" \
+        resetpass "$(valkey_pass_hash "$password")" \
         resetkeys clearselectors "${acl_comms_keys[@]}" \
         resetchannels "&*" \
         "${acl_comms_commands[@]}" \
@@ -2724,7 +2738,7 @@ provision_dashboard_acl() {
     if ! REDISCLI_AUTH="$admin_password" valkey-cli -p "$valkey_port" \
         ACL SETUSER geodineum_dashboard \
         on \
-        resetpass ">${password}" \
+        resetpass "$(valkey_pass_hash "$password")" \
         resetkeys "%R~*" "%W~geodineum:audit-log:operator-actions" \
         resetchannels \
         +@read \

@@ -94,7 +94,9 @@ fi
 
 # 7-9. live ValKey checks (only if we have the pieces)
 if [[ -n "$CLI" && -n "$MASTER_IP" && -r "$PW_FILE" ]]; then
-    AUTH=( -h "$MASTER_IP" -p "$PORT" --user "$USER_NAME" -a "$(cat "$PW_FILE")" --no-auth-warning )
+    # The password travels in the environment, not argv (-a): /proc/<pid>/cmdline is world-readable.
+    export REDISCLI_AUTH; REDISCLI_AUTH="$(<"$PW_FILE")"
+    AUTH=( -h "$MASTER_IP" -p "$PORT" --user "$USER_NAME" --no-auth-warning )
 
     pong="$("$CLI" "${AUTH[@]}" PING 2>/dev/null)"
     [[ "$pong" == "PONG" ]] && P "authenticated PING over VPN → PONG (user ${USER_NAME})" \
