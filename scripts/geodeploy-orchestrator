@@ -77,6 +77,11 @@ geodeploy_repo "Geodineum" "main" || { _GD_FAILED_REPOS+=("Geodineum"); geodeplo
 # Re-install /usr/local/lib/geodineum helpers (sourced by the CLI and gNode's build).
 geodeploy_ensure_helper_libs || geodeploy_log "ensure_helper_libs: FAILED (continuing)"
 
+# Geodineum-BAK is root's whole (root runs its code), asserted BEFORE any repo is pulled: the sweep pulls a
+# checkout as the owner of its .git, so a BAK whose .git drifted to another account fails git in a folder that
+# account cannot enter, every cycle, until this runs. Not a CORE_REPO, so nothing else sweeps it.
+geodeploy_fix_bak_perms "${GEODINEUM_ROOT}/Geodineum-BAK" || geodeploy_log "fix_bak_perms: FAILED (continuing)"
+
 # =============================================================================
 # Core ecosystem repos
 # =============================================================================
@@ -131,9 +136,6 @@ geodeploy_ensure_dash_members || geodeploy_log "ensure_dash_members: FAILED (con
 
 geodeploy_fix_config_perms "/etc/geodineum" || geodeploy_log "fix_config_perms: FAILED (continuing)"
 geodeploy_fix_all_credentials "/etc/geodineum/credentials" || geodeploy_log "fix_all_credentials: FAILED (continuing)"
-
-# Geodineum-BAK is not a CORE_REPO, so nothing else sweeps it.
-geodeploy_fix_bak_perms "${GEODINEUM_ROOT}/Geodineum-BAK" || geodeploy_log "fix_bak_perms: FAILED (continuing)"
 
 # The COMMS signing key lives in /var/lib, outside the /etc/geodineum sweep.
 geodeploy_fix_comms_signing_key || geodeploy_log "fix_comms_signing_key: FAILED (continuing)"

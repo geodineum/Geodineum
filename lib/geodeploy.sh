@@ -1426,14 +1426,28 @@ geodeploy_fix_comms_signing_key() {
     return 0
 }
 
-# Geodineum-BAK: root owns it, the backup timer runs its scripts as gnode; directories keep setgid as fix_perms sets it.
+# Geodineum-BAK: root owns all of it (root runs its code), the backup timer runs its scripts as gnode and writes
+# backups/; directories keep setgid as fix_perms sets it.
 geodeploy_fix_bak_perms() {
     local bak="${1:-${GEODINEUM_ROOT}/Geodineum-BAK}"
     [[ -d "$bak" ]] || return 0
-    _gd_own "$bak" root gnode
+    # The WHOLE checkout, .git included. Root runs its code (sites-backup.service as root, deploy.sh
+    # installs its units and logrotate config), and the sweep pulls a checkout as the owner of its
+    # .git: asserting root on the top folder and scripts/ alone left .git with the deploy user after
+    # an installer pass, so every cycle ran git as an account that cannot enter the folder ("cannot
+    # change to .../Geodineum-BAK/: Permission denied") and .last-success was withheld for days.
+    # backups/ and logs/ are data, the gnode timer's (geodeploy_fix_bak_dirs).
+    _gd_own_tree "$bak" root gnode \( -path "$bak/backups" -o -path "$bak/logs" \) -prune -o
     _gd_mode "$bak" 2750
+    # No group or other write on code root runs (the gnode group has login members).
+    local -a gw=(); local _p
+    while IFS= read -r -d '' _p; do gw+=("$_p"); done < <(find "$bak" \( -path "$bak/backups" -o -path "$bak/logs" \) \
+        -prune -o ! -type l \( -perm -g+w -o -perm -o+w \) -print0 2>/dev/null)
+    if (( ${#gw[@]} )); then
+        printf '%s\0' "${gw[@]}" | xargs -0r "${_GD_PRIV_ARGV[@]}" /usr/bin/chmod g-w,o-w 2>/dev/null || true
+        _gd_note_fix "${bak}(group write removed from ${#gw[@]})"
+    fi
     if [[ -d "$bak/scripts" ]]; then
-        _gd_own_tree "$bak/scripts" root gnode
         _gd_mode_tree "$bak/scripts" 2750 -type d -not -path '*/.git/*'
         _gd_mode_tree "$bak/scripts" 0750 -type f -name '*.sh' -not -path '*/.git/*'
     fi

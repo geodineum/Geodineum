@@ -4025,7 +4025,7 @@ phase_services() {
              -exec sh -c 'head -c 2 "$1" 2>/dev/null | grep -q "^#!" && chmod 0750 "$1"' _ {} \; 2>/dev/null
     }
 
-    for repo_dir in gNode Geodineum-BAK; do
+    for repo_dir in gNode; do
         if [[ -d "${INSTALL_ROOT}/${repo_dir}" ]]; then
             if type geodeploy_fix_perms &>/dev/null; then
                 geodeploy_fix_perms "${INSTALL_ROOT}/${repo_dir}" "${DEPLOY_USER}" "gnode"
@@ -4037,6 +4037,21 @@ phase_services() {
             fi
         fi
     done
+
+    # Geodineum-BAK is root's whole: root runs its code (sites-backup.service, deploy.sh installs its units and
+    # logrotate config), and the sweep pulls a checkout as the owner of its .git. Handing it to the deploy user
+    # here split it from the sweep's root assertion, and every later cycle failed git in a folder the deploy
+    # user cannot enter. One rule for both: the sweep's (geodeploy_fix_bak_perms).
+    if [[ -d "${INSTALL_ROOT}/Geodineum-BAK" ]]; then
+        if type geodeploy_fix_bak_perms &>/dev/null; then
+            geodeploy_fix_bak_perms "${INSTALL_ROOT}/Geodineum-BAK"
+        else
+            chown -R root:gnode "${INSTALL_ROOT}/Geodineum-BAK"
+            [[ -d "${INSTALL_ROOT}/Geodineum-BAK/backups" ]] && chown -R gnode:gnode "${INSTALL_ROOT}/Geodineum-BAK/backups"
+            find "${INSTALL_ROOT}/Geodineum-BAK" -type d -exec chmod 2750 {} \;
+            __chmod_files_by_kind "${INSTALL_ROOT}/Geodineum-BAK"
+        fi
+    fi
 
     # COMMS has its own group; only its runtime-writable dirs belong to the service user.
     if [[ -d "${INSTALL_ROOT}/Geodineum-COMMS" ]]; then
