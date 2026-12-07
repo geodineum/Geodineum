@@ -999,8 +999,8 @@ geodeploy_ensure_code_members() {
 }
 
 # Converge geodineum-dash membership (readers of the dashboard credential); reload FPM only on change.
-# The credential reads every key, every site's secrets (payment keys among them) included: it is the operators'
-# (gnode, a deploy user that is a login), never a web pool's. A site's pool user or www-data in the group is taken out.
+# Allowlist policy: only gnode, a login deploy user, and human login operators (never www-data, never
+# any web_* or recorded site pool user, never any nologin/false service account) may hold this group.
 geodeploy_ensure_dash_members() {
     local changed=0 u fpm
     getent group geodineum-dash >/dev/null 2>&1 \
@@ -1013,14 +1013,43 @@ geodeploy_ensure_dash_members() {
         id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -cx geodineum-dash >/dev/null && continue
         _gd_priv /usr/sbin/usermod -aG geodineum-dash "$u" 2>/dev/null && changed=1
     done
-    for u in www-data $(declare -F site_pool_users >/dev/null && site_pool_users); do
-        [[ -n "$u" && "$u" != gnode && "$u" != "$du" ]] || continue
-        id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -cx geodineum-dash >/dev/null || continue
+
+    local pool_users=$'\n' _pu
+    if declare -F site_pool_users >/dev/null; then
+        while IFS= read -r _pu; do
+            [[ -n "$_pu" ]] && pool_users+="${_pu}"$'\n'
+        done < <(site_pool_users)
+    fi
+
+    # Inspect actual group members from getent PLUS www-data and known site_pool_users.
+    local candidates=""
+    local group_members
+    group_members="$(getent group geodineum-dash 2>/dev/null | cut -d: -f4 | tr ',' '\n' || true)"
+    candidates="$(printf '%s\n%s\n%s\n' "$group_members" "www-data" "${pool_users}" | awk 'NF && !seen[$0]++')"
+
+    local shell
+    while IFS= read -r u; do
+        [[ -n "$u" ]] || continue
+        [[ "$u" == gnode || ( -n "$du" && "$u" == "$du" ) ]] && continue
+        # Allowlist: a human operator login (not www-data, not web_*, not a site pool, not nologin/false) stays.
+        if [[ "$u" != "www-data" && "$u" != web_* && "$pool_users" != *$'\n'"${u}"$'\n'* ]]; then
+            shell="$(getent passwd "$u" 2>/dev/null | cut -d: -f7)"
+            if [[ -n "$shell" && "$shell" != */nologin && "$shell" != */false ]]; then
+                continue
+            fi
+        fi
+        if ! id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -cx geodineum-dash >/dev/null; then
+            # Still remove if getent group listed it explicitly (e.g., deleted/stale account).
+            [[ $'\n'"${group_members}"$'\n' == *$'\n'"${u}"$'\n'* ]] || continue
+        fi
         if _gd_priv /usr/bin/gpasswd -d "$u" geodineum-dash >/dev/null 2>&1; then
             changed=1
-            geodeploy_log "ensure_dash_members: removed ${u} from geodineum-dash (a web pool never reads the dashboard credential)"
+            geodeploy_log "ensure_dash_members: removed ${u} from geodineum-dash (not in operator allowlist)"
+        else
+            geodeploy_log "ensure_dash_members: WARN failed to remove ${u} from geodineum-dash"
         fi
-    done
+    done <<< "$candidates"
+
     [[ $changed -eq 0 ]] && return 0
     geodeploy_log "ensure_dash_members: geodineum-dash membership changed → reloading PHP-FPM"
     for fpm in $(geodeploy_fpm_units); do _gd_priv /usr/bin/systemctl reload "$fpm" 2>/dev/null || true; done

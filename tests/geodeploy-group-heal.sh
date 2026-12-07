@@ -60,6 +60,38 @@ is "no pool user is added, even with DASH=1 in its record" "$(calls 'usermod -aG
 is "a pool user outside the group is left alone" "$(calls 'web_other')" 0
 is "an operator and gnode stay" "$(calls 'gpasswd -d operator') $(calls 'gpasswd -d gnode')" "0 0"
 is "PHP-FPM reloads, so running workers drop the group" "$(calls '^/usr/bin/systemctl reload php8.3-fpm$')" 1
+
+# Allowlist: an unlisted web_orphan or nologin account in getent group geodineum-dash is ALSO removed,
+# and a failed gpasswd -d logs a warning instead of failing silently.
+getent() {
+    if [[ "$1" == group && "${2:-}" == geodineum-dash ]]; then
+        echo "geodineum-dash:x:998:gnode,operator,web_orphan,svc_nologin"
+        return 0
+    fi
+    if [[ "$1" == passwd && "${2:-}" == operator ]]; then
+        echo "operator:x:1001:1001::/home/operator:/bin/bash"
+        return 0
+    fi
+    if [[ "$1" == passwd && "${2:-}" == svc_nologin ]]; then
+        echo "svc_nologin:x:997:997::/nonexistent:/usr/sbin/nologin"
+        return 0
+    fi
+    [[ "$1" == group ]] && return 0
+    command getent "$@"
+}
+: > "$PRIV"; : > "$GEODEPLOY_LOG"
+GROUPS_OF=([gnode]="gnode geodineum-dash" [operator]="operator geodineum-dash" [web_orphan]="web_orphan geodineum-dash" [svc_nologin]="svc_nologin geodineum-dash")
+GEODEPLOY_DEPLOY_USER=nobody-here geodeploy_ensure_dash_members
+is "unlisted web_orphan member is removed by allowlist" "$(calls '^/usr/bin/gpasswd -d web_orphan geodineum-dash$')" 1
+is "unlisted nologin service member is removed by allowlist" "$(calls '^/usr/bin/gpasswd -d svc_nologin geodineum-dash$')" 1
+is "human login operator still stays under allowlist" "$(calls 'gpasswd -d operator')" 0
+
+_gd_priv() { echo "$*" >> "$PRIV"; [[ "$1" == /usr/bin/gpasswd ]] && return 1; return 0; }
+: > "$PRIV"; : > "$GEODEPLOY_LOG"
+GEODEPLOY_DEPLOY_USER=nobody-here geodeploy_ensure_dash_members
+is "failed gpasswd -d logs a WARN instead of failing silently" "$(grep -c 'WARN failed to remove web_orphan from geodineum-dash' "$GEODEPLOY_LOG" | tr -d ' ')" 1
+_gd_priv() { echo "$*" >> "$PRIV"; }
+getent() { [[ "$1" == group ]] && return 0; command getent "$@"; }
 unset -f site_pool_users site_pool_flag_users
 
 # the daemon binary: a root build writes root:root; it must carry the gNode checkout's group (run as gnode)
