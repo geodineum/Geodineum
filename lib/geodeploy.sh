@@ -269,38 +269,120 @@ _geodeploy_git_as() {
     geodeploy_run_as "$owner" git "$@"
 }
 
+# Optional deploy pinning and commit signature enforcement.
+GEODEPLOY_PINS_FILE="${GEODEPLOY_PINS_FILE:-/etc/geodineum/deploy-pins.conf}"
+GEODEPLOY_ALLOWED_SIGNERS="${GEODEPLOY_ALLOWED_SIGNERS:-/etc/geodineum/deploy-allowed-signers}"
+GEODEPLOY_REQUIRE_SIGNED="${GEODEPLOY_REQUIRE_SIGNED:-auto}"
+
+# Resolve the target ref for a repo: a pin in deploy-pins.conf (`name|ref_or_sha`) wins over floating origin/<branch>.
+geodeploy_target_ref() {
+    local name="$1"
+    local branch="$2"
+    if [[ -n "$name" && -f "$GEODEPLOY_PINS_FILE" && ! -L "$GEODEPLOY_PINS_FILE" && -r "$GEODEPLOY_PINS_FILE" ]]; then
+        if [[ "${EUID:-$(id -u)}" -eq 0 && "$(_gd_owner_of "$GEODEPLOY_PINS_FILE")" != root ]]; then
+            geodeploy_log "${name}: WARN ignoring ${GEODEPLOY_PINS_FILE} (not owned by root)"
+        else
+            local pin_name pin_ref
+            while IFS='|' read -r pin_name pin_ref || [[ -n "$pin_name" ]]; do
+                pin_name="${pin_name%%#*}"
+                pin_name="${pin_name//[[:space:]]/}"
+                pin_ref="${pin_ref%%#*}"
+                pin_ref="${pin_ref//[[:space:]]/}"
+                if [[ "$pin_name" == "$name" && -n "$pin_ref" ]]; then
+                    echo "$pin_ref"
+                    return 0
+                fi
+            done < "$GEODEPLOY_PINS_FILE"
+        fi
+    fi
+    echo "origin/${branch}"
+}
+
+# Verify a commit signature before resetting a checkout to it.
+# Enforced when GEODEPLOY_REQUIRE_SIGNED=true or when GEODEPLOY_ALLOWED_SIGNERS exists and is non-empty.
+geodeploy_verify_commit() {
+    local target_ref="$1"
+    local name="${2:-repo}"
+    local enforce=0
+
+    case "$GEODEPLOY_REQUIRE_SIGNED" in
+        true|1|yes) enforce=1 ;;
+        false|0|no) enforce=0 ;;
+        *) [[ -s "$GEODEPLOY_ALLOWED_SIGNERS" ]] && enforce=1 ;;
+    esac
+
+    (( enforce )) || return 0
+
+    if [[ ! -f "$GEODEPLOY_ALLOWED_SIGNERS" || -L "$GEODEPLOY_ALLOWED_SIGNERS" || ! -r "$GEODEPLOY_ALLOWED_SIGNERS" ]]; then
+        geodeploy_log "${name}: ERROR signature verification required but ${GEODEPLOY_ALLOWED_SIGNERS} is missing or unreadable — deploy REFUSED"
+        return 1
+    fi
+    if [[ "${EUID:-$(id -u)}" -eq 0 && "$(_gd_owner_of "$GEODEPLOY_ALLOWED_SIGNERS")" != root ]]; then
+        geodeploy_log "${name}: ERROR ${GEODEPLOY_ALLOWED_SIGNERS} is not owned by root — deploy REFUSED"
+        return 1
+    fi
+
+    local out=""
+    if [[ "${GEODEPLOY_GPG_VERIFY:-false}" == "true" ]]; then
+        out="$(geodeploy_as_owner git verify-commit "$target_ref" 2>&1)" || {
+            geodeploy_log "${name}: ERROR GPG signature verification failed for ${target_ref} — deploy REFUSED"
+            [[ -n "$out" ]] && _geodeploy_redact <<< "$out" >> "$GEODEPLOY_LOG"
+            return 1
+        }
+    else
+        out="$(geodeploy_as_owner git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=${GEODEPLOY_ALLOWED_SIGNERS}" \
+            verify-commit "$target_ref" 2>&1)" || {
+            geodeploy_log "${name}: ERROR SSH commit signature verification failed for ${target_ref} — deploy REFUSED"
+            [[ -n "$out" ]] && _geodeploy_redact <<< "$out" >> "$GEODEPLOY_LOG"
+            return 1
+        }
+    fi
+    return 0
+}
+
 geodeploy_has_changes() {
     local branch="$1"
+    local target="${2:-origin/${branch}}"
     local local_rev remote_rev
 
     local_rev=$(geodeploy_as_owner git rev-parse HEAD 2>/dev/null)
-    remote_rev=$(geodeploy_as_owner git rev-parse "origin/${branch}" 2>/dev/null)
+    remote_rev=$(geodeploy_as_owner git rev-parse "${target}^{commit}" 2>/dev/null || geodeploy_as_owner git rev-parse "$target" 2>/dev/null)
+    [[ -n "$remote_rev" ]] || return 1
 
     [[ "$local_rev" != "$remote_rev" ]]
 }
 
 geodeploy_get_changed() {
     local branch="$1"
-    geodeploy_as_owner git diff --name-only HEAD "origin/${branch}" 2>/dev/null
+    local target="${2:-origin/${branch}}"
+    geodeploy_as_owner git diff --name-only HEAD "$target" 2>/dev/null
 }
 
 geodeploy_get_revs() {
     local branch="$1"
+    local target="${2:-origin/${branch}}"
     local local_rev remote_rev count
 
     local_rev=$(geodeploy_as_owner git rev-parse --short HEAD 2>/dev/null)
-    remote_rev=$(geodeploy_as_owner git rev-parse --short "origin/${branch}" 2>/dev/null)
-    count=$(geodeploy_as_owner git rev-list --count HEAD.."origin/${branch}" 2>/dev/null || echo 0)
+    remote_rev=$(geodeploy_as_owner git rev-parse --short "${target}^{commit}" 2>/dev/null || geodeploy_as_owner git rev-parse --short "$target" 2>/dev/null)
+    count=$(geodeploy_as_owner git rev-list --count "HEAD..${target}" 2>/dev/null || echo 0)
 
     echo "${local_rev}|${remote_rev}|${count}"
 }
 
 geodeploy_pull() {
     local branch="$1"
-    # Deploy targets mirror origin: reset, never merge; checkout -B re-attaches a detached HEAD.
-    geodeploy_as_owner git reset --hard "origin/${branch}" 2>> "$GEODEPLOY_LOG" || return 1
-    geodeploy_as_owner git symbolic-ref -q HEAD >/dev/null 2>&1 \
-        || geodeploy_as_owner git checkout -B "$branch" "origin/${branch}" 2>> "$GEODEPLOY_LOG"
+    local target="${2:-origin/${branch}}"
+    local name="${3:-${branch}}"
+
+    geodeploy_verify_commit "$target" "$name" || return 1
+
+    # Deploy targets mirror origin (or the pinned ref): reset, never merge; checkout -B re-attaches a detached HEAD.
+    geodeploy_as_owner git reset --hard "$target" 2>> "$GEODEPLOY_LOG" || return 1
+    if [[ "$target" == "origin/${branch}" ]]; then
+        geodeploy_as_owner git symbolic-ref -q HEAD >/dev/null 2>&1 \
+            || geodeploy_as_owner git checkout -B "$branch" "$target" 2>> "$GEODEPLOY_LOG"
+    fi
 }
 
 # =============================================================================
@@ -412,16 +494,50 @@ _gd_daemon_env() {
     v="${v//\"/}"; v="${v//\'/}"; echo "${v// /}"
 }
 
+# Run a script located inside a checkout strictly as that checkout's owner, never as root
+# when the checkout or script is owned by a non-root user, and never through a symlink.
+_gd_exec_checkout_script() {
+    local repo_dir="$1"
+    local script="$2"
+    local label="$3"
+    shift 3
+
+    if [[ -L "$script" ]]; then
+        geodeploy_log "${label}: WARN refused to run symlinked script ${script}"
+        return 126
+    fi
+    if [[ ! -f "$script" || ! -x "$script" ]]; then
+        return 127
+    fi
+
+    local repo_owner script_owner
+    repo_owner="$(geodeploy_checkout_owner "$repo_dir")"
+    script_owner="$(_gd_owner_of "$script")"
+
+    if [[ "$repo_owner" == root && "$script_owner" != root ]]; then
+        geodeploy_log "${label}: WARN refused to run ${script} as root (file owner is ${script_owner})"
+        return 126
+    fi
+    if [[ "$repo_owner" != root && "$script_owner" != "$repo_owner" ]]; then
+        geodeploy_log "${label}: WARN refused to run ${script} (owner mismatch: ${script_owner} vs checkout owner ${repo_owner})"
+        return 126
+    fi
+
+    geodeploy_run_as "$repo_owner" "$@"
+}
+
 # Best effort: the daemon and COMMS re-read their site discovery now. Never fails the sweep.
 geodeploy_announce_deployed() {
     local name="$1" rev="$2"
-    local vcli="${GEODINEUM_ROOT}/gNode/scripts/valkey-cli-secure.sh"
-    [[ -x "$vcli" ]] || { geodeploy_log "${name}: WARN component_deployed not announced (valkey-cli-secure.sh not found)"; return 0; }
+    local gnode_dir="${GEODINEUM_ROOT}/gNode"
+    local vcli="${gnode_dir}/scripts/valkey-cli-secure.sh"
+    [[ -x "$vcli" && ! -L "$vcli" ]] || { geodeploy_log "${name}: WARN component_deployed not announced (valkey-cli-secure.sh not found)"; return 0; }
     local ns node data id
     ns="$(_gd_daemon_env GNODE_TOPOLOGY_NAMESPACE)"; ns="${ns:-geodineum}"
     node="$(_gd_daemon_env GNODE_NODE_ID)"; node="${node:-$(hostname -s)}"
     data=$(printf '{"component":"%s","rev":"%s","node":"%s","ts":%s}' "$name" "${rev:0:12}" "$node" "$(date +%s)")
-    id=$(VALKEY_USER=gnode_daemon timeout 5 "$vcli" XADD "{${ns}}:gnode:broadcast:global" MAXLEN '~' 1000 '*' \
+    id=$(_gd_exec_checkout_script "$gnode_dir" "$vcli" "$name" \
+        env VALKEY_USER=gnode_daemon timeout 5 "$vcli" XADD "{${ns}}:gnode:broadcast:global" MAXLEN '~' 1000 '*' \
         type component_deployed data "$data" 2>&1) || true
     if [[ "$id" =~ ^[0-9]+-[0-9]+$ ]]; then
         geodeploy_log "${name}: announced component_deployed"
@@ -434,13 +550,15 @@ geodeploy_announce_deployed() {
 # APCu survives an FPM reload; the config loaders compare this generation on every hit.
 geodeploy_action_generation_bump() {
     local name="$1"
-    local vcli="${GEODINEUM_ROOT}/gNode/scripts/valkey-cli-secure.sh"
-    if [[ ! -x "$vcli" ]]; then
+    local gnode_dir="${GEODINEUM_ROOT}/gNode"
+    local vcli="${gnode_dir}/scripts/valkey-cli-secure.sh"
+    if [[ ! -x "$vcli" || -L "$vcli" ]]; then
         geodeploy_log "${name}: WARN generation-bump skipped (valkey-cli-secure.sh not found)"
         return 0
     fi
     local sites
-    sites=$(VALKEY_USER=gnode_daemon "$vcli" SMEMBERS gnode:sites:registry 2>/dev/null) || sites=""
+    sites=$(_gd_exec_checkout_script "$gnode_dir" "$vcli" "$name" \
+        env VALKEY_USER=gnode_daemon "$vcli" SMEMBERS gnode:sites:registry 2>/dev/null) || sites=""
     if [[ -z "$sites" ]]; then
         geodeploy_log "${name}: WARN generation-bump skipped (registry unreadable as daemon tier — APCu config stale for up to 300 s)"
         return 0
@@ -448,7 +566,8 @@ geodeploy_action_generation_bump() {
     local site n=0 gen
     while IFS= read -r site; do
         [[ -n "$site" ]] || continue
-        if gen=$(VALKEY_USER=gnode_daemon "$vcli" FCALL GNODE_CONSTELLATION_GENERATION_INCR 0 "$site" "deploy:${name}" 2>&1); then
+        if gen=$(_gd_exec_checkout_script "$gnode_dir" "$vcli" "$name" \
+            env VALKEY_USER=gnode_daemon "$vcli" FCALL GNODE_CONSTELLATION_GENERATION_INCR 0 "$site" "deploy:${name}" 2>&1); then
             n=$((n + 1))
         else
             geodeploy_log "${name}: WARN generation-bump failed for ${site}: ${gen}"
@@ -504,16 +623,23 @@ geodeploy_action_php_fpm_restart() {
 
 geodeploy_action_lua_reload() {
     local name="$1"
-    local script="${GEODINEUM_ROOT}/gNode/scripts/load-valkey-functions.sh"
+    local gnode_dir="${GEODINEUM_ROOT}/gNode"
+    local script="${gnode_dir}/scripts/load-valkey-functions.sh"
 
-    if [[ -x "$script" ]]; then
-        if "$script" >/dev/null 2>&1; then
-            geodeploy_log "${name}: lua-functions-reloaded"
-        else
-            geodeploy_log "${name}: WARN lua-reload-failed"
-        fi
-    else
+    if [[ -L "$script" ]]; then
+        geodeploy_log "${name}: WARN lua-reload refused (symlink: ${script})"
+        return 1
+    fi
+    if [[ ! -x "$script" ]]; then
         geodeploy_log "${name}: WARN lua reload script not found"
+        return 0
+    fi
+
+    # Never execute a deploy-user-owned script as root: run strictly as the gNode checkout's owner.
+    if _gd_exec_checkout_script "$gnode_dir" "$script" "$name" "$script" >/dev/null 2>&1; then
+        geodeploy_log "${name}: lua-functions-reloaded"
+    else
+        geodeploy_log "${name}: WARN lua-reload-failed"
     fi
 }
 
@@ -903,15 +1029,25 @@ geodeploy_ensure_dash_members() {
 # Keep the helper list in lockstep with install.sh ensure_bootstrap_loader_installed.
 geodeploy_ensure_helper_libs() {
     local src="${_GEODEPLOY_LIB_DIR}"
+    local repo_dir
+    repo_dir="$(dirname "$src")"
     local dst="/usr/local/lib/geodineum"
     if [[ ! -f "${src}/bootstrap-loader.sh" ]]; then
         geodeploy_log "ensure_helper_libs: source bootstrap-loader.sh missing at ${src} (skipped)"
         return 0
     fi
+    if [[ "$(geodeploy_checkout_owner "$repo_dir")" != root ]]; then
+        geodeploy_log "ensure_helper_libs: WARN skipped (${repo_dir} is not owned by root; install helper libs by hand)"
+        return 0
+    fi
     _gd_priv /usr/bin/install -d -m 0755 -o root -g root "$dst" 2>/dev/null
     local _helper
     for _helper in bootstrap-loader.sh common.sh cli-helpers.sh manifest-registry.sh manifest-policy.sh manifest-install.sh assert-env-readable.sh; do
-        [[ -f "${src}/${_helper}" ]] || continue
+        [[ -f "${src}/${_helper}" && ! -L "${src}/${_helper}" ]] || continue
+        if [[ "$(_gd_owner_of "${src}/${_helper}")" != root ]]; then
+            geodeploy_log "ensure_helper_libs: WARN skipped ${_helper} (not owned by root)"
+            continue
+        fi
         _gd_priv /usr/bin/install -m 0755 -o root -g root "${src}/${_helper}" "${dst}/${_helper}" 2>/dev/null
     done
 }
@@ -1435,12 +1571,17 @@ for e in d.get('pro', []):
             failed=1
             continue
         fi
-        geodeploy_has_changes "$branch" || continue
+        local pro_target
+        pro_target="$(geodeploy_target_ref "$label" "$branch")"
+        if [[ "$pro_target" != "origin/${branch}" ]]; then
+            geodeploy_as_owner git fetch --tags origin 2>> "$GEODEPLOY_LOG" || true
+        fi
+        geodeploy_has_changes "$branch" "$pro_target" || continue
 
-        IFS='|' read -r local_rev remote_rev count <<< "$(geodeploy_get_revs "$branch")"
-        changed=$(geodeploy_get_changed "$branch")
+        IFS='|' read -r local_rev remote_rev count <<< "$(geodeploy_get_revs "$branch" "$pro_target")"
+        changed=$(geodeploy_get_changed "$branch" "$pro_target")
         geodeploy_handle_dirty discard "$label"
-        if ! geodeploy_pull "$branch"; then
+        if ! geodeploy_pull "$branch" "$pro_target" "$label"; then
             geodeploy_log "${label}: ERROR pull-failed"
             failed=1
             continue
@@ -1612,7 +1753,13 @@ geodeploy_repo() {
         return 1
     }
 
-    if ! geodeploy_has_changes "$branch"; then
+    local target_ref
+    target_ref="$(geodeploy_target_ref "$name" "$branch")"
+    if [[ "$target_ref" != "origin/${branch}" ]]; then
+        geodeploy_as_owner git fetch --tags origin 2>> "$GEODEPLOY_LOG" || true
+    fi
+
+    if ! geodeploy_has_changes "$branch" "$target_ref"; then
         # No new commits, but ownership may have drifted; skip what other rules own on purpose.
         if [[ -f "${repo_dir}/geodeploy.yaml" ]]; then
             geodeploy_parse_descriptor "${repo_dir}/geodeploy.yaml" || true
@@ -1638,14 +1785,14 @@ geodeploy_repo() {
 
     local pre_deploy_rev
     pre_deploy_rev=$(geodeploy_as_owner git rev-parse HEAD 2>/dev/null)
-    IFS='|' read -r local_rev remote_rev count <<< "$(geodeploy_get_revs "$branch")"
+    IFS='|' read -r local_rev remote_rev count <<< "$(geodeploy_get_revs "$branch" "$target_ref")"
 
     geodeploy_handle_dirty "$_GD_DIRTY" "$name" || return 0
 
     local changed
-    changed=$(geodeploy_get_changed "$branch")
+    changed=$(geodeploy_get_changed "$branch" "$target_ref")
 
-    if geodeploy_pull "$branch"; then
+    if geodeploy_pull "$branch" "$target_ref" "$name"; then
         geodeploy_log "${name}: PULL ${local_rev}→${remote_rev} (${count} commits)"
 
         # The pull may have changed geodeploy.yaml itself.
@@ -1687,14 +1834,22 @@ geodeploy_repo() {
         fi
 
         # Best-effort: publish the manifest to ValKey for `geodineum describe` and `geodineum logs`.
+        # Only source from a root-owned Geodineum checkout when running as root.
         local _registry_lib="${GEODINEUM_ROOT}/Geodineum/lib/manifest-registry.sh"
-        if [[ -f "${repo_dir}/geodeploy.yaml" && -r "$_registry_lib" ]]; then
-            # shellcheck source=/dev/null
-            source "$_registry_lib"
-            manifest_publish_registry "${repo_dir}/geodeploy.yaml" 2>/dev/null || true
+        if [[ -f "${repo_dir}/geodeploy.yaml" && -r "$_registry_lib" && ! -L "$_registry_lib" ]]; then
+            if [[ "${EUID:-$(id -u)}" -ne 0 ]] \
+                    || { [[ "$(geodeploy_checkout_owner "${GEODINEUM_ROOT}/Geodineum")" == root ]] \
+                         && [[ "$(_gd_owner_of "$_registry_lib")" == root ]]; }; then
+                # shellcheck source=/dev/null
+                source "$_registry_lib"
+                manifest_publish_registry "${repo_dir}/geodeploy.yaml" 2>/dev/null || true
+            else
+                geodeploy_log "${name}: WARN skipped manifest_publish_registry (${_registry_lib} is not root-owned)"
+            fi
         fi
     else
         geodeploy_log "${name}: ERROR pull-failed ${local_rev}→${remote_rev}"
+        return 1
     fi
 }
 

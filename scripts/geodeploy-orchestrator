@@ -23,9 +23,27 @@ umask 027
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GEODINEUM_REPO="$(dirname "$SCRIPT_DIR")"
+_SELF_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+_LIB_PATH="${GEODINEUM_REPO}/lib/geodeploy.sh"
+
+# Never execute or source deploy-user-owned orchestrator code as root.
+for _trust_path in "$_SELF_PATH" "$_LIB_PATH"; do
+    if [[ -L "$_trust_path" || "$(/usr/bin/stat -c %U "$_trust_path" 2>/dev/null)" != root ]]; then
+        mkdir -p /var/log/geodineum/deploy 2>/dev/null || true
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ORCHESTRATOR: REFUSED — ${_trust_path} must be a root-owned regular file" \
+            >> /var/log/geodineum/deploy/auto-deploy.log 2>/dev/null || true
+        exit 1
+    fi
+done
+if [[ -d "${GEODINEUM_REPO}/.git" && "$(/usr/bin/stat -c %U "${GEODINEUM_REPO}/.git" 2>/dev/null)" != root ]]; then
+    mkdir -p /var/log/geodineum/deploy 2>/dev/null || true
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ORCHESTRATOR: REFUSED — ${GEODINEUM_REPO} checkout must be owned by root" \
+        >> /var/log/geodineum/deploy/auto-deploy.log 2>/dev/null || true
+    exit 1
+fi
 
 # The lib turns on set -e; if sourcing it fails, record that in the log.
-if ! source "${GEODINEUM_REPO}/lib/geodeploy.sh"; then
+if ! source "$_LIB_PATH"; then
     mkdir -p /var/log/geodineum/deploy 2>/dev/null || true
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] ORCHESTRATOR: lib source FAILED — run aborted before any deploy" \
         >> /var/log/geodineum/deploy/auto-deploy.log 2>/dev/null || true

@@ -78,6 +78,7 @@ SITE_ENV=""
 DRY_RUN=false
 SKIP_BUILD=false
 YES_MODE=false
+ENABLE_AUTO_DEPLOY="${GEODINEUM_AUTO_DEPLOY:-false}"
 # Wizard state
 DEPLOY_TIER=""            # web | full | compute | replica (when joining constellation)
 MASTER_IP=""              # constellation master's VPN IP (non-interactive join)
@@ -171,6 +172,9 @@ usage() {
     echo "  --skip-build            Skip compilation (use existing binaries)"
     echo "  --branch <ref>          Git branch/tag to fetch for ALL component repos"
     echo "                          (default: each repo's main), e.g. --branch my-feature-branch"
+    echo "  --enable-auto-deploy    Opt in to root's */5 geodeploy-orchestrator cron"
+    echo "                          (off by default; pin commits via /etc/geodineum/deploy-pins.conf"
+    echo "                          and enforce signed commits via /etc/geodineum/deploy-allowed-signers)"
     echo "  --yes, -y               Non-interactive (accept defaults)"
     echo "  --help, -h              Show this help"
     echo ""
@@ -211,6 +215,7 @@ parse_args() {
             --join)         JOIN_BUNDLE="$2"; shift 2 ;;
             --install-root) INSTALL_ROOT="$2"; shift 2 ;;
             --branch)       GEODINEUM_BRANCH="$2"; shift 2 ;;
+            --enable-auto-deploy) ENABLE_AUTO_DEPLOY=true; shift ;;
             --help|-h)      banner; usage; exit 0 ;;
             *)              log_error "Unknown option: $1"; usage; exit 1 ;;
         esac
@@ -1089,17 +1094,23 @@ wizard_apply_constellation_bundle() {
     CONSTELLATION_REPLICA_PW="$(printf '%s\n' "$decoded" \
         | awk '/^---VALKEY_REPLICA_PASSWORD---/{f=1;next} /^---VALKEY_NODE_USER---/{f=0} /^===END===/{f=0} f' | sed '/^[[:space:]]*$/d' | head -1)"
 
-    # Optional per-node ValKey identity; without it the node uses the shared gnode_daemon login.
+    # Per-node ValKey identity is required for joined workers (least privilege; no FUNCTION LOAD).
     CONSTELLATION_NODE_USER="$(printf '%s\n' "$decoded" \
         | awk '/^---VALKEY_NODE_USER---/{f=1;next} /^---VALKEY_NODE_PASSWORD---/{f=0} f' | sed '/^[[:space:]]*$/d' | head -1)"
     CONSTELLATION_NODE_PW="$(printf '%s\n' "$decoded" \
         | awk '/^---VALKEY_NODE_PASSWORD---/{f=1;next} /^===END===/{f=0} f' | sed '/^[[:space:]]*$/d' | head -1)"
 
     if [[ -n "$CONSTELLATION_NODE_USER" ]] && [[ -n "$CONSTELLATION_NODE_PW" ]]; then
+        # Never store the master's shared gnode_daemon password alongside a per-node identity.
+        CONSTELLATION_DAEMON_PW=""
         log_success "Bundle applied — WireGuard config + credentials captured (identity: ${CONSTELLATION_NODE_USER})."
+    elif [[ "${GEODINEUM_ALLOW_LEGACY_SHARED_DAEMON_PW:-false}" == "true" && -n "$CONSTELLATION_DAEMON_PW" ]]; then
+        log_warning "Bundle lacks a per-node identity — allowing legacy shared gnode_daemon password due to GEODINEUM_ALLOW_LEGACY_SHARED_DAEMON_PW=true."
     else
-        log_success "Bundle applied — WireGuard config + credentials captured."
-        log_info "No per-node ValKey identity in this bundle — using the shared gnode_daemon login."
+        log_error "Bundle has no per-node ValKey identity (VALKEY_NODE_USER / VALKEY_NODE_PASSWORD)."
+        log_error "Refusing to fall back to the master's shared gnode_daemon credential."
+        log_info  "Re-enroll this node on the master with an updated 'geodineum node add' so a least-privilege gnode_node_<name> login is minted."
+        return 1
     fi
     systemctl enable --now wg-quick@wg-geodineum 2>/dev/null || true
     local master_ip="${VALKEY_HOST:-10.66.0.1}"
@@ -2464,7 +2475,7 @@ provision_daemon_acl() {
         log_success "Generated gnode_daemon credential at ${cred_file}"
     fi
 
-    # FUNCTION is not in @dangerous, so FLUSH and RESTORE are denied explicitly; defined only here.
+    # FUNCTION is not in @dangerous, so DELETE, FLUSH, and RESTORE are denied explicitly; defined only here.
     local acl_rule_file="/etc/geodineum/components/gnode-daemon/acl-daemon-tier.rule"
     local acl_daemon_tier=(
         on
@@ -2472,6 +2483,7 @@ provision_daemon_acl() {
         resetchannels "&*"
         +@all
         -@dangerous
+        "-function|delete"
         "-function|flush"
         "-function|restore"
     )
@@ -3614,7 +3626,7 @@ phase_config() {
     fi
 
     track_path_if_new /etc/geodineum/dashboard
-    # The only credentials www-data can read live here, apart from credentials/.
+    # Operator-only dashboard credential directory (gnode + deploy user; never web pools).
     install -d -m 0750 -o root -g geodineum-dash /etc/geodineum/dashboard
 
     # ── 5. Resolve operator-supplied config values ────────────────────────
@@ -4880,25 +4892,32 @@ main() {
     fi
 
     if [[ "$DRY_RUN" != "true" ]]; then
-        # The sweep runs as root: it pulls and builds root's checkouts itself and the rest as the deploy user.
+        # Automatic root cron deploys are opt-in: floating upstream branches must not run as root
+        # without explicit operator consent (and should be paired with deploy-pins.conf / deploy-allowed-signers).
         local orchestrator="${INSTALL_ROOT}/Geodineum/scripts/geodeploy-orchestrator"
-        if [[ -f "$orchestrator" ]]; then
-            local cron_line="*/5 * * * * ${orchestrator}"
-            if [[ -n "$DEPLOY_USER" && "$DEPLOY_USER" != root ]] \
-                    && crontab -u "$DEPLOY_USER" -l 2>/dev/null | grep -c "geodeploy-orchestrator\|auto-deploy\.sh" >/dev/null; then
-                crontab -u "$DEPLOY_USER" -l 2>/dev/null | grep -v "geodeploy-orchestrator\|auto-deploy\.sh" \
-                    | crontab -u "$DEPLOY_USER" - 2>/dev/null \
-                    && log_info "Removed the sweep from ${DEPLOY_USER}'s crontab (it runs from root's now)"
-            fi
-            if ! crontab -l 2>/dev/null | grep -c "geodeploy-orchestrator" >/dev/null; then
-                { crontab -l 2>/dev/null || true; echo "$cron_line"; } | crontab - 2>/dev/null && \
-                    log_success "Geodeploy cron installed (every 5 min, root's crontab)" || \
-                    log_warning "Could not install cron — add to root's crontab: ${cron_line}"
+        if [[ "$ENABLE_AUTO_DEPLOY" == "true" ]]; then
+            if [[ -f "$orchestrator" ]]; then
+                local cron_line="*/5 * * * * ${orchestrator}"
+                if [[ -n "$DEPLOY_USER" && "$DEPLOY_USER" != root ]] \
+                        && crontab -u "$DEPLOY_USER" -l 2>/dev/null | grep -c "geodeploy-orchestrator\|auto-deploy\.sh" >/dev/null; then
+                    crontab -u "$DEPLOY_USER" -l 2>/dev/null | grep -v "geodeploy-orchestrator\|auto-deploy\.sh" \
+                        | crontab -u "$DEPLOY_USER" - 2>/dev/null \
+                        && log_info "Removed the sweep from ${DEPLOY_USER}'s crontab (it runs from root's now)"
+                fi
+                if ! crontab -l 2>/dev/null | grep -c "geodeploy-orchestrator" >/dev/null; then
+                    { crontab -l 2>/dev/null || true; echo "$cron_line"; } | crontab - 2>/dev/null && \
+                        log_success "Geodeploy cron installed (every 5 min, root's crontab)" || \
+                        log_warning "Could not install cron — add to root's crontab: ${cron_line}"
+                else
+                    log_info "Geodeploy cron already installed"
+                fi
+                log_info "Pin refs in /etc/geodineum/deploy-pins.conf and enforce commit signatures via /etc/geodineum/deploy-allowed-signers"
             else
-                log_info "Geodeploy cron already installed"
+                log_warning "Geodeploy orchestrator not found at ${orchestrator}"
             fi
         else
-            log_warning "Geodeploy orchestrator not found at ${orchestrator}"
+            log_info "Auto-deploy root cron not installed (opt-in via --enable-auto-deploy or GEODINEUM_AUTO_DEPLOY=true)"
+            log_detail "Recommended: configure /etc/geodineum/deploy-pins.conf and /etc/geodineum/deploy-allowed-signers before enabling"
         fi
 
         local sudoers_tpl="${INSTALL_ROOT}/Geodineum/templates/sudoers-geodeploy.tpl"
