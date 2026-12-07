@@ -737,14 +737,22 @@ for action in sorted(matched_actions):
     local _actions=()
     mapfile -t _actions < "${GEODEPLOY_LOG}.actions.$$"
     rm -f "${GEODEPLOY_LOG}.actions.$$"
-    local action
+    local action _gnode_queued=0
     for action in "${_actions[@]}"; do
         case "$action" in
             build)
-                if geodeploy_action_build "$repo_dir" "$name"; then _GD_BUILT=1; else _GD_BUILD_FAILED=1; fi
+                if [[ "$name" == "gNode" ]]; then
+                    # Every daemon build goes through one gate (geodeploy_gnode_rebuild_pending): the
+                    # extensions verified by the running binary first, held and retried when an input
+                    # moves, restarted only after a build that succeeded. Built once per cycle, after
+                    # the pro extensions are pulled too.
+                    : > "$(_gd_gnode_pending)"; _gnode_queued=1
+                    geodeploy_log "gNode: rebuild queued for the signature gate (reported as pro/gNode)"
+                elif geodeploy_action_build "$repo_dir" "$name"; then _GD_BUILT=1; else _GD_BUILD_FAILED=1; fi
                 ;;
             restart)
-                _GD_RESTART_QUEUED="$name"
+                # The gate restarts gNode after its build; a restart now would only cycle the old binary.
+                (( _gnode_queued )) || _GD_RESTART_QUEUED="$name"
                 ;;
             opcache-clear)
                 geodeploy_action_opcache_clear "$name"
@@ -1568,13 +1576,16 @@ _gd_pro_group() {
     if getent group geodineum-pro >/dev/null 2>&1; then echo geodineum-pro; else echo geodineum-code; fi
 }
 
+# The daemon rebuild marker: queued by gNode's own trigger or a pro extension's change, consumed by the gate.
+_gd_gnode_pending() { echo "$(dirname "$GEODEPLOY_LOG")/.pro-gnode-rebuild-pending"; }
+
 geodeploy_deploy_pro() {
     local pro_root="${GEODINEUM_ROOT}/pro"
     [[ -d "$pro_root" ]] || return 0
 
     local manifest="${pro_root}/manifest.yaml"
     local pending
-    pending="$(dirname "$GEODEPLOY_LOG")/.pro-gnode-rebuild-pending"
+    pending="$(_gd_gnode_pending)"
     local failed=0 php_changed=0 lua_changed=0
     local entries name branch remote comp_type pro_dir label changed local_rev remote_rev count
 
@@ -1663,10 +1674,6 @@ for e in d.get('pro', []):
         fi
     done
 
-    if [[ -f "$pending" ]]; then
-        geodeploy_pro_rebuild_daemon "$pending" || failed=1
-    fi
-    geodeploy_fix_daemon_binary
     if (( lua_changed )); then
         geodeploy_action_lua_reload "pro/gNode"
     fi
@@ -1686,7 +1693,19 @@ geodeploy_fix_daemon_binary() {
     _gd_mode "$(dirname "$bin")" 2750
 }
 
-# build.rs drops an unverified extension, so rebuild only when all verify; a failure retries on a new commit.
+# Once per cycle, after the core repos and pro/ are pulled, on every host: the daemon is rebuilt only through
+# geodeploy_pro_rebuild_daemon, whichever side queued it. gNode's own trigger used to build directly, without the
+# extension check, without a retry once its commit was pulled, and with a restart even when the build failed.
+geodeploy_gnode_rebuild_pending() {
+    local pending rc=0
+    pending="$(_gd_gnode_pending)"
+    if [[ -f "$pending" ]]; then geodeploy_pro_rebuild_daemon "$pending" || rc=1; fi
+    geodeploy_fix_daemon_binary
+    return "$rc"
+}
+
+# The daemon build gate. build.rs refuses an unverified extension (the build fails), so verify with the running binary
+# first: a rebuild that cannot pass is held with its reason, its inputs recorded, and retried when any of them moves.
 geodeploy_pro_rebuild_daemon() {
     local pending="$1"
     local gnode_dir="${GEODINEUM_ROOT}/gNode"
@@ -1699,14 +1718,15 @@ geodeploy_pro_rebuild_daemon() {
     _GD_RUN_AS="$(geodeploy_checkout_owner "$gnode_dir")"
     if [[ "$(cat "$pending" 2>/dev/null)" == "$inputs" ]]; then return 1; fi
 
-    if [[ ! -x "$bin" ]]; then
+    local -a exts=()
+    for ext in "${GEODINEUM_ROOT}"/pro/gNode/*/; do [[ -f "${ext}extension.yaml" ]] && exts+=("${ext%/}"); done
+    if (( ${#exts[@]} )) && [[ ! -x "$bin" ]]; then
         geodeploy_log "pro/gNode: ERROR rebuild held (no daemon binary to verify extensions with)"
         echo "$inputs" > "$pending"
         return 1
     fi
-    for ext in "${GEODINEUM_ROOT}"/pro/gNode/*/; do
-        [[ -f "${ext}extension.yaml" ]] || continue
-        geodeploy_as_owner "$bin" verify-extension "${ext%/}" >/dev/null 2>&1 || bad+=" $(basename "$ext")"
+    for ext in "${exts[@]}"; do
+        geodeploy_as_owner "$bin" verify-extension "$ext" >/dev/null 2>&1 || bad+=" $(basename "$ext")"
     done
     if [[ -n "$bad" ]]; then
         geodeploy_log "pro/gNode: ERROR rebuild held (signature verification failed:${bad}; a rebuild would drop them)"

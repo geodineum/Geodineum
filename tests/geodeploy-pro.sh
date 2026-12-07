@@ -1,5 +1,6 @@
 #!/bin/bash
-# geodeploy_deploy_pro against local bare remotes with stubbed actions; touches no /opt, needs no sudo.
+# geodeploy_deploy_pro and the daemon build gate (geodeploy_gnode_rebuild_pending) against local bare remotes with
+# stubbed actions, as the orchestrator runs them, plus gNode's own build trigger; touches no /opt, needs no sudo.
 # usage: tests/geodeploy-pro.sh [sandbox-dir]
 set -uo pipefail
 LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/geodeploy.sh"
@@ -29,6 +30,11 @@ cat > "$SB/root/gNode/geodeploy.yaml" <<'EOF'
 runtime:
   group: gnode
   service: gnode-daemon
+triggers:
+  - match: "daemon/functions/**"
+    actions: [lua-reload]
+  - match: "daemon/src/**|daemon/Cargo*"
+    actions: [build, restart]
 build:
   command: scripts/build.sh
 EOF
@@ -59,6 +65,7 @@ run() {
     : > "$ACT"
     local before; before=$(wc -l < "$GEODEPLOY_LOG")
     RC=0; geodeploy_deploy_pro >/dev/null 2>&1 || RC=$?
+    geodeploy_gnode_rebuild_pending >/dev/null 2>&1 || RC=1
     cd "$SB" || exit 1
     CYCLE_LOG=$(tail -n +"$((before + 1))" "$GEODEPLOY_LOG")
 }
@@ -152,9 +159,36 @@ run
 check "fetch failure: logged, rc 1, others deploy"  'has_log "ext-a: ERROR fetch-failed" && [[ $RC == 1 ]] && has_log "gCore-A: PULL"'
 git -C "$SB/root/pro/gNode/ext-a" remote set-url origin "$SB/remotes/ext-a.git"
 
+# gNode's own build trigger (daemon/src/**) goes through the same gate as the extensions.
+core() {  # <changed file>: gNode's trigger as geodeploy_repo runs it after a pull
+    ( cd "$SB/root/gNode" && echo "$RANDOM" >> f && g commit -am "core $1" )
+    : > "$ACT"; _GD_RESTART_QUEUED=""
+    geodeploy_parse_descriptor "$SB/root/gNode/geodeploy.yaml" >/dev/null 2>&1
+    geodeploy_match_and_run "$SB/root/gNode" gNode "$1" >/dev/null 2>&1
+    CORE_RESTART="$_GD_RESTART_QUEUED"
+}
+core daemon/src/main.rs
+check "core change: queued for the gate, not built or restarted" 'no_act build && [[ -z $CORE_RESTART ]] && [[ -e $PENDING ]]'
+run
+check "core change: the gate builds once, then restarts"        'has_act "build pro/gNode [scripts/build.sh --force]" && has_act "restart gNode [gnode-daemon]" && [[ $(grep -c "^build" $ACT) == 1 ]] && [[ $RC == 0 ]] && [[ ! -e $PENDING ]]'
+core daemon/functions/x.lua
+check "core Lua change: reloaded, no rebuild queued"            'has_act "lua gNode" && no_act build && [[ ! -e $PENDING ]]'
+push ext-bad BAD x; push ext-bad src/handlers/h.rs r4; run
+core daemon/src/main.rs; run
+check "core change, unverifiable extension: held, no restart"   'has_log "rebuild held (signature verification failed: ext-bad" && no_act build && no_act restart && [[ $RC == 1 ]] && [[ -s $PENDING ]]'
+run
+check "held core change, same inputs: no retry, still rc 1"     'no_act build && [[ $RC == 1 ]]'
+rmpush ext-bad BAD; push ext-bad extension.sig s4; run
+check "extension re-signed: the held core change builds"         'has_act "build pro/gNode [scripts/build.sh --force]" && has_act "restart gNode [gnode-daemon]" && [[ $RC == 0 ]] && [[ ! -e $PENDING ]]'
+
 GEODINEUM_ROOT="$SB/empty"; mkdir -p "$SB/empty"
 run
 check "host without pro/: no-op"                    '[[ $RC == 0 ]] && [[ ! -s $ACT ]]'
+mkdir -p "$SB/empty/gNode"; cp "$SB/root/gNode/geodeploy.yaml" "$SB/empty/gNode/"; ( cd "$SB/empty/gNode" && g init && echo x > f && g add -A && g commit -m init )
+( cd "$SB/empty/gNode" && echo y >> f && g commit -am core ); : > "$ACT"; _GD_RESTART_QUEUED=""
+geodeploy_parse_descriptor "$SB/empty/gNode/geodeploy.yaml" >/dev/null 2>&1; geodeploy_match_and_run "$SB/empty/gNode" gNode daemon/src/main.rs >/dev/null 2>&1
+run
+check "host without pro/ or a binary: core change still builds" 'has_act "build pro/gNode [scripts/build.sh --force]" && has_act "restart gNode [gnode-daemon]" && [[ $RC == 0 ]] && [[ ! -e $PENDING ]]'
 
 echo "---- $PASS passed, $FAIL failed"
 exit $(( FAIL > 0 ))

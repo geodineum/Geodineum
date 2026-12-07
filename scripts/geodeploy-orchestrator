@@ -109,6 +109,10 @@ done
 # No-op on a host without a pro/ directory.
 geodeploy_deploy_pro || { _GD_FAILED_REPOS+=("pro"); geodeploy_log "pro: deploy FAILED (continuing)"; }
 
+# Every daemon build, queued by gNode's own trigger or by a pro extension, goes through one gate once the
+# core repos and pro/ are pulled: extensions verified first, a held build retried when an input moves.
+geodeploy_gnode_rebuild_pending || { _GD_FAILED_REPOS+=("gNode-daemon"); geodeploy_log "gNode daemon: rebuild FAILED or held (continuing)"; }
+
 # =============================================================================
 # Site-local repos (opt-in, never shipped)
 # =============================================================================
