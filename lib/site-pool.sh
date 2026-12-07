@@ -37,6 +37,16 @@ site_pool_sweep_wait() {   # <pattern> -> prints why not, returns 1; silent and 
     return 0
 }
 
+# Every site user with a record: site_pool_users
+site_pool_users() {
+    local f
+    for f in "$SITE_POOL_RECORDS"/*.env; do
+        [[ -f "$f" ]] || continue
+        ( site_pool_read "$f" 2>/dev/null || exit 0; [[ -n "$SP_SITE_USER" ]] && echo "$SP_SITE_USER" ) || true
+    done
+    return 0
+}
+
 # The site users whose record sets a flag: site_pool_flag_users PRO|DASH
 site_pool_flag_users() {
     local f

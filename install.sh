@@ -3569,9 +3569,9 @@ phase_config() {
 
     local deploy_user="${SUDO_USER:-$(whoami)}"
 
-    # www-data joins only geodineum-dash: PHP can read the read-only dashboard token, never other credentials.
+    # www-data joins no credential group: the dashboard token reads every key, every site's secrets
+    # included, so no web-facing PHP holds it (the deploy sweep takes www-data out where it was added).
     id -u gnode    &>/dev/null && true   # gnode in gnode primary only
-    [[ "${DEPLOY_TIER:-}" == compute || "${DEPLOY_TIER:-}" == replica ]] || { id -u www-data &>/dev/null && usermod -aG geodineum-dash www-data 2>/dev/null || true; }
     id -u "$deploy_user" &>/dev/null && usermod -aG geodineum-creds "$deploy_user" 2>/dev/null || true
     id -u "$deploy_user" &>/dev/null && usermod -aG geodineum-dash  "$deploy_user" 2>/dev/null || true
     # gnode reads the admin credential for ACL work and rotates the dashboard token.
@@ -3582,7 +3582,7 @@ phase_config() {
     log_success "Group memberships:"
     log_detail "  gnode:           gnode (daemon-only)"
     log_detail "  geodineum-creds: gnode, ${deploy_user} (daemon + admin creds)"
-    log_detail "  geodineum-dash:  gnode, www-data, ${deploy_user} (dashboard token)"
+    log_detail "  geodineum-dash:  gnode, ${deploy_user} (dashboard token)"
     log_detail "  geodineum-bootstrap: gnode (reads bootstrap.env at daemon start)"
 
     track_path_if_new /etc/geodineum/credentials

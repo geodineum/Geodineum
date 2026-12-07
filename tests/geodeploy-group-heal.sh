@@ -48,6 +48,20 @@ is "both members already: nothing runs" "$(wc -l < "$PRIV" | tr -d ' ')" 0
 GEODEPLOY_DEPLOY_USER=nobody-here geodeploy_ensure_dash_members
 is "the dashboard group heals with usermod from /usr/sbin too" "$(calls '^/usr/sbin/usermod -aG geodineum-dash gnode$')" 1
 
+# The dashboard credential reads every key, every site's secrets included: no web pool holds it, whatever its record says.
+: > "$PRIV"; GROUPS_OF=([gnode]="gnode geodineum-dash" [www-data]="www-data geodineum-dash" [operator]="operator geodineum-dash"
+    [web_staging_x]="web_staging_x geodineum-code geodineum-dash" [web_other]="web_other geodineum-code")
+site_pool_users() { printf '%s\n' web_staging_x web_other; }
+site_pool_flag_users() { echo web_staging_x; }   # an older record still says DASH="1"
+GEODEPLOY_DEPLOY_USER=nobody-here geodeploy_ensure_dash_members
+is "a site's pool user leaves the dashboard group" "$(calls '^/usr/bin/gpasswd -d web_staging_x geodineum-dash$')" 1
+is "www-data leaves it too" "$(calls '^/usr/bin/gpasswd -d www-data geodineum-dash$')" 1
+is "no pool user is added, even with DASH=1 in its record" "$(calls 'usermod -aG geodineum-dash web_')" 0
+is "a pool user outside the group is left alone" "$(calls 'web_other')" 0
+is "an operator and gnode stay" "$(calls 'gpasswd -d operator') $(calls 'gpasswd -d gnode')" "0 0"
+is "PHP-FPM reloads, so running workers drop the group" "$(calls '^/usr/bin/systemctl reload php8.3-fpm$')" 1
+unset -f site_pool_users site_pool_flag_users
+
 # the daemon binary: a root build writes root:root; it must carry the gNode checkout's group (run as gnode)
 OTHER=$(command id -Gn | tr " " "\n" | grep -vx "$(command id -gn)" | head -1)
 if [[ -n "$OTHER" ]]; then

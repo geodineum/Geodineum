@@ -113,7 +113,7 @@ do_close() {
         echo "  FAIL www-data has a crontab (crontab -l -u www-data); its jobs lose the groups below"; stop=1
     else echo "  OK   www-data has no crontab"; fi
     local why
-    if why=$(site_pool_sweep_wait 'site_pool_flag_users DASH'); then
+    if why=$(site_pool_sweep_wait 'a web pool never reads the dashboard credential'); then
         echo "  OK   the deploy sweep no longer adds www-data to geodineum-dash"
     else echo "  FAIL $why (it would put www-data back in geodineum-dash and restart the web tier)"; stop=1; fi
     (( stop )) && { say "STOP: nothing changed"; exit 1; }

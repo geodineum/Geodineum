@@ -873,18 +873,27 @@ geodeploy_ensure_code_members() {
 }
 
 # Converge geodineum-dash membership (readers of the dashboard credential); reload FPM only on change.
+# The credential reads every key, every site's secrets (payment keys among them) included: it is the operators'
+# (gnode, a deploy user that is a login), never a web pool's. A site's pool user or www-data in the group is taken out.
 geodeploy_ensure_dash_members() {
     local changed=0 u fpm
     getent group geodineum-dash >/dev/null 2>&1 \
         || { _gd_priv /usr/sbin/groupadd --system geodineum-dash 2>/dev/null && changed=1; }
-    # A site's pool user joins only when its record says DASH="1"; the deploy user only when it is a login (an operator).
     local du="${GEODEPLOY_DEPLOY_USER:-}"
     case "$(getent passwd "$du" 2>/dev/null | cut -d: -f7)" in */nologin|*/false) du="" ;; esac
-    for u in gnode "$du" $(declare -F site_pool_flag_users >/dev/null && site_pool_flag_users DASH); do
+    for u in gnode "$du"; do
         [[ -n "$u" ]] || continue
         id "$u" >/dev/null 2>&1 || continue
         id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -cx geodineum-dash >/dev/null && continue
         _gd_priv /usr/sbin/usermod -aG geodineum-dash "$u" 2>/dev/null && changed=1
+    done
+    for u in www-data $(declare -F site_pool_users >/dev/null && site_pool_users); do
+        [[ -n "$u" && "$u" != gnode && "$u" != "$du" ]] || continue
+        id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -cx geodineum-dash >/dev/null || continue
+        if _gd_priv /usr/bin/gpasswd -d "$u" geodineum-dash >/dev/null 2>&1; then
+            changed=1
+            geodeploy_log "ensure_dash_members: removed ${u} from geodineum-dash (a web pool never reads the dashboard credential)"
+        fi
     done
     [[ $changed -eq 0 ]] && return 0
     geodeploy_log "ensure_dash_members: geodineum-dash membership changed → reloading PHP-FPM"

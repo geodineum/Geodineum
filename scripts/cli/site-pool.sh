@@ -20,8 +20,9 @@ Options (apply; stored in /etc/geodineum/web/<site_id>.env and reused by later r
   --docroot <dir>     a docroot of this site id; repeat for a preview copy (default /var/www/<domain from id>)
   --kind wp|standalone
   --pro | --no-pro    let the site load /opt/geodineum/pro/gCore (group geodineum-pro), or stop it
-  --dash | --no-dash  add the site user to geodineum-dash (the cross-site read-only ValKey token
-                      /etc/geodineum/dashboard; no PHP reads it today), or remove it
+  --no-dash           take the site user out of geodineum-dash (kept for old records; every apply
+                      does it). There is no --dash: that token reads every key, every site's
+                      secrets included, so a site's PHP never holds it
   --max-children <n>  default 8
   --php <x.y>         move the pool to this PHP (kept in the record; a new record starts on the
                       version that serves the shared pool, never on another one merely installed)
@@ -40,7 +41,7 @@ while [[ $# -gt 0 ]]; do case "$1" in
     --kind) KIND="$2"; shift 2 ;;
     --pro) PRO=1; shift ;;
     --no-pro) PRO=0; shift ;;
-    --dash) DASH=1; shift ;;
+    --dash) echo "--dash: a site's PHP never holds the dashboard credential (it reads every key, every site's secrets included)" >&2; exit 2 ;;
     --no-dash) DASH=0; shift ;;
     --max-children) MAXC="$2"; shift 2 ;;
     --php) PHPARG="$2"; [[ "$PHPARG" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "--php x.y" >&2; exit 2; }; shift 2 ;;
@@ -80,7 +81,8 @@ load_record() {
     fi
     [[ "$SP_KIND" == standalone && -z "$SP_WRITABLE" ]] && SP_WRITABLE="uploads"
     [[ -n "$PRO" ]] && SP_PRO="$PRO"
-    [[ -n "$DASH" ]] && SP_DASH="$DASH"
+    # A web pool never reads the dashboard credential: an older record's DASH="1" is cleared here.
+    SP_DASH=0
     [[ -n "$MAXC" ]] && SP_MAX_CHILDREN="$MAXC"
     [[ -n "$BASEDIR" ]] && SP_BASEDIR="$BASEDIR"
     # shellcheck disable=SC2086
