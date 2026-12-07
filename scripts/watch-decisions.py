@@ -10,6 +10,7 @@ buttons removed. Not mine: the watch's --reject <id>, which sends the urgent ale
 Once, after both watches have taken the findings that were open before, sends them as one message with buttons.
 """
 import argparse
+import hashlib
 import hmac
 import importlib.util
 import json
@@ -21,7 +22,64 @@ import time
 import urllib.request
 
 COMMS_ENV = "/etc/geodineum/components/geodineum-comms/geodineum-comms.env"
+COMMS_SIGNING_KEY = "/var/lib/geodineum-comms/receipt_signing.key"
 LIB = "/usr/local/lib/geodineum"
+INBOUND_MAC_DOMAIN = b"geodineum-comms-inbound-v1\n"
+INBOUND_MAC_VERSION = "1"
+INBOUND_MAC_FIELDS = (
+    "type",
+    "chat_id",
+    "operator_id",
+    "operator_name",
+    "text",
+    "reply_to_msg_id",
+    "channel_source",
+    "ts",
+    "chat_type",
+    "is_callback",
+    "callback_query_id",
+    "callback_message_id",
+)
+
+
+def derive_inbound_mac_key(secret_bytes):
+    return hashlib.sha256(INBOUND_MAC_DOMAIN + secret_bytes).digest()
+
+
+def load_inbound_mac_key(explicit_key, env_map, key_file):
+    raw = (explicit_key or os.environ.get("COMMS_INBOUND_HMAC_KEY", "") or env_map.get("COMMS_INBOUND_HMAC_KEY", "")).strip().strip("'\"")
+    if raw:
+        return derive_inbound_mac_key(raw.encode("utf-8"))
+    if key_file and os.path.isfile(key_file):
+        try:
+            content = open(key_file, "r", encoding="utf-8").read().strip()
+        except OSError:
+            return None
+        alg, sep, priv_hex = content.partition(":")
+        if sep and alg == "ed25519":
+            try:
+                seed = bytes.fromhex(priv_hex.strip())
+            except ValueError:
+                return None
+            if len(seed) >= 32:
+                return derive_inbound_mac_key(seed[:32])
+    return None
+
+
+def verify_inbound_mac(key, stream, fields):
+    if fields.get("inbound_mac_v") != INBOUND_MAC_VERSION:
+        return False
+    provided = fields.get("inbound_mac", "")
+    if len(provided) != 64:
+        return False
+    parts = [b"v=1\n"]
+    s_bytes = stream.encode("utf-8")
+    parts.append(f"stream={len(s_bytes)}:".encode("ascii") + s_bytes + b"\n")
+    for k in INBOUND_MAC_FIELDS:
+        v_bytes = fields.get(k, "").encode("utf-8")
+        parts.append(f"{k}={len(v_bytes)}:".encode("ascii") + v_bytes + b"\n")
+    expected = hmac.new(key, b"".join(parts), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, provided)
 
 
 def _lib():
@@ -41,6 +99,8 @@ def args_():
                    help=f"default: estate={LIB}/estate-watch.py:/var/lib/geodineum/estate-watch and the same for account")
     a.add_argument("--admins", default=os.environ.get("WATCH_DECISIONS_ADMINS", ""), help="Telegram ids, comma-separated (default: COMMS_ADMIN_IDS)")
     a.add_argument("--comms-env", default=COMMS_ENV)
+    a.add_argument("--inbound-key", default="", help="HMAC key authenticating COMMS inbound entries (default: COMMS_INBOUND_HMAC_KEY or --comms-key-file)")
+    a.add_argument("--comms-key-file", default=COMMS_SIGNING_KEY, help="COMMS Ed25519 signing key file used to derive the inbound HMAC key")
     a.add_argument("--site", default=os.environ.get("WATCH_DECISIONS_SITE") or "geodineum", help="the operators' site: replies and the one-time message")
     a.add_argument("--env", default="production")
     a.add_argument("--group", default="")
@@ -117,11 +177,14 @@ def bridge(a, vk, ws, host):
     W.save(sf, dict(st, bridge=int(time.time())), 0o640)
 
 
-def handle(a, vk, ws, admins, token, f):
+def handle(a, vk, ws, admins, token, mac_key, stream, f):
     if f.get("is_callback") != "true":
         return
     m = W.CALLBACK.match(f.get("text", ""))
     if not m:
+        return
+    if not verify_inbound_mac(mac_key, stream, f):
+        print("  REFUSED a press with missing or invalid inbound signature")
         return
     action, nonce = m.groups()
     op = f.get("operator_id", "")
@@ -177,6 +240,11 @@ def main():
         print(f"== on {host}: no admin allowlist (--admins, WATCH_DECISIONS_ADMINS, or COMMS_ADMIN_IDS in {a.comms_env}): refusing to apply any press")
         status(a, "no admin allowlist")
         return 2
+    mac_key = load_inbound_mac_key(a.inbound_key, ce, a.comms_key_file)
+    if not mac_key:
+        print(f"== on {host}: no inbound HMAC key (--inbound-key, COMMS_INBOUND_HMAC_KEY, or {a.comms_key_file}): refusing to apply any press")
+        status(a, "no inbound hmac key")
+        return 2
     token = ce.get("TELEGRAM_BOT_TOKEN", "").strip("'\"")
     inbound = ce.get("COMMS_INBOUND_SITE", "").strip("'\"") or "geodineum"
     stream, group = f"{{{inbound}}}:gnode:comms:inbound:{a.env}", a.group or f"watch-decisions-{host}"
@@ -197,7 +265,7 @@ def main():
             entries = r[0][1] if r else []
             for eid, flat in entries:
                 try:
-                    handle(a, vk, ws, admins, token, dict(zip(flat[0::2], flat[1::2])))
+                    handle(a, vk, ws, admins, token, mac_key, stream, dict(zip(flat[0::2], flat[1::2])))
                 except (OSError, subprocess.SubprocessError, W.VKError) as e:
                     print(f"  ..   press {eid} not applied: {e}")
                     error = error or f"press not applied: {e}"

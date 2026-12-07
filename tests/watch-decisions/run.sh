@@ -25,7 +25,7 @@ valkey-cli -p "$P" ACL SETUSER default off >/dev/null
 va() { REDISCLI_AUTH=test-only-pw valkey-cli -p "$P" --user gnode_daemon --no-auth-warning --raw "$@"; }
 printf 'test-only-pw\n' > "$D/pw"; chmod 0600 "$D/pw"
 printf 'VALKEY_HOST=127.0.0.1\nVALKEY_PORT=%s\n' "$P" > "$D/bootstrap.env"
-printf 'COMMS_ADMIN_IDS=111,222\nTELEGRAM_BOT_TOKEN=test-bot-token-0000\nCOMMS_INBOUND_SITE=geodineum\n' > "$D/comms.env"
+printf 'COMMS_ADMIN_IDS=111,222\nTELEGRAM_BOT_TOKEN=test-bot-token-0000\nCOMMS_INBOUND_SITE=geodineum\nCOMMS_INBOUND_HMAC_KEY=test-inbound-hmac-secret\n' > "$D/comms.env"
 OUT='{geodineum}:gnode:comms:production'; IN='{geodineum}:gnode:comms:inbound:production'
 
 cat > "$D/tg.py" <<'PY'
@@ -62,7 +62,7 @@ mkdir -p "$D/vh" "$D/rec" "$D/www/forgotten"
 printf '<VirtualHost *:443>\n  ServerName forgotten.test\n  DocumentRoot %s\n</VirtualHost>\n' "$D/www/forgotten" > "$D/vh/forgotten.conf"
 ew() { python3 -I "$EW" --vhosts "$D/vh" --records "$D/rec" --allow "$D/allow" --state "$D/est" --status "$D/nodir/s" --no-net --private "$D/none" \
        --bootstrap "$D/bootstrap.env" --valkey-cred "$D/pw" "$@" 2>&1; }
-rd() { python3 -I "$WD" --watch "estate=$EW:$D/est" --watch "account=$AW:$D/acc" --comms-env "$D/comms.env" --state "$D/wd" --status "$D/nodir/s" \
+rd() { python3 -I "$WD" --watch "estate=$EW:$D/est" --watch "account=$AW:$D/acc" --comms-env "$D/comms.env" --comms-key-file "$D/no-key" --state "$D/wd" --status "$D/nodir/s" \
        --bootstrap "$D/bootstrap.env" --valkey-cred "$D/pw" --telegram-api "http://127.0.0.1:$(cat "$D/tg.port")" "$@" 2>&1; }
 n_out() { va XLEN "$OUT"; }
 field() { python3 -I -B -c 'import importlib.util,sys
@@ -70,7 +70,25 @@ s=importlib.util.spec_from_file_location("w",sys.argv[1]); w=importlib.util.modu
 e=w.VK("127.0.0.1",sys.argv[2],"gnode_daemon","test-only-pw").call("XREVRANGE",sys.argv[3],"+","-","COUNT",1)[0][1]
 print(dict(zip(e[0::2],e[1::2])).get(sys.argv[4],""))' "$HERE/scripts/watch_findings.py" "$P" "$OUT" "$1"; }
 rec() { python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); r=[dict(v,id=k) for k,v in s.get("findings",{}).items() if sys.argv[2] in v["text"]]; print(r[0].get(sys.argv[3]) if r else "none")' "$1/state.json" "$2" "$3"; }
-press() { va XADD "$IN" '*' type telegram chat_id 999 operator_id "$3" operator_name F text "wd:$1:$2" is_callback true callback_query_id q callback_message_id 77 >/dev/null; }
+sign_press() {
+    python3 -I -c '
+import hashlib, hmac, sys
+key = hashlib.sha256(b"geodineum-comms-inbound-v1\n" + sys.argv[1].encode()).digest()
+stream, op, text = sys.argv[2], sys.argv[3], sys.argv[4]
+fields = {"type":"telegram","chat_id":"999","operator_id":op,"operator_name":"F","text":text,
+          "reply_to_msg_id":"","channel_source":"telegram","ts":"","chat_type":"private",
+          "is_callback":"true","callback_query_id":"q","callback_message_id":"77"}
+parts = [b"v=1\n", f"stream={len(stream.encode())}:".encode() + stream.encode() + b"\n"]
+for k in ("type","chat_id","operator_id","operator_name","text","reply_to_msg_id","channel_source","ts","chat_type","is_callback","callback_query_id","callback_message_id"):
+    v = fields[k].encode()
+    parts.append(f"{k}={len(v)}:".encode() + v + b"\n")
+print(hmac.new(key, b"".join(parts), hashlib.sha256).hexdigest())
+' "$1" "$IN" "$2" "$3"
+}
+press() {
+    local mac; mac="$(sign_press test-inbound-hmac-secret "$3" "wd:$1:$2")"
+    va XADD "$IN" '*' type telegram chat_id 999 operator_id "$3" operator_name F text "wd:$1:$2" reply_to_msg_id "" channel_source telegram ts "" chat_type private is_callback true callback_query_id q callback_message_id 77 inbound_mac_v 1 inbound_mac "$mac" >/dev/null
+}
 
 o=$(aw); eq "account watch, first run: baseline, nothing sent" 0 "$(n_out)"
 touch "$R/etc/systemd/system/kworker.service"; printf 'tcp LISTEN 0 5 0.0.0.0:4444 0.0.0.0:*\n' >> "$D/ports.out"
@@ -101,6 +119,20 @@ o=$(rd); eq "the reader with no press: nothing sent" 2 "$(n_out)"
 press a "$NU" 333; o=$(rd)
 has "a press from an id not in the allowlist is refused" "REFUSED" "$o"
 eq "and changes nothing" "alerted $NU" "$(rec "$D/acc" kworker status) $(rec "$D/acc" kworker nonce)"
+# Forged unsigned press with valid admin id & valid nonce MUST be refused (audit finding #10)
+va XADD "$IN" '*' type telegram chat_id 999 operator_id 111 operator_name F text "wd:a:$NU" is_callback true callback_query_id q callback_message_id 77 >/dev/null; o=$(rd)
+has "an unsigned forged press with valid admin id and nonce is refused" "REFUSED" "$o"
+eq "unsigned forged press changes nothing" "alerted $NU" "$(rec "$D/acc" kworker status) $(rec "$D/acc" kworker nonce)"
+# Forged press signed with wrong key MUST be refused
+bad_mac="$(sign_press wrong-key 111 "wd:a:$NU")"
+va XADD "$IN" '*' type telegram chat_id 999 operator_id 111 operator_name F text "wd:a:$NU" reply_to_msg_id "" channel_source telegram ts "" chat_type private is_callback true callback_query_id q callback_message_id 77 inbound_mac_v 1 inbound_mac "$bad_mac" >/dev/null; o=$(rd)
+has "a wrong-key press is refused" "REFUSED" "$o"
+eq "wrong-key press changes nothing" "alerted $NU" "$(rec "$D/acc" kworker status) $(rec "$D/acc" kworker nonce)"
+# Tampered operator_id on a legitimately signed press MUST be refused
+legit_mac="$(sign_press test-inbound-hmac-secret 333 "wd:a:$NU")"
+va XADD "$IN" '*' type telegram chat_id 999 operator_id 111 operator_name F text "wd:a:$NU" reply_to_msg_id "" channel_source telegram ts "" chat_type private is_callback true callback_query_id q callback_message_id 77 inbound_mac_v 1 inbound_mac "$legit_mac" >/dev/null; o=$(rd)
+has "a tampered operator_id press is refused" "REFUSED" "$o"
+eq "tampered press changes nothing" "alerted $NU" "$(rec "$D/acc" kworker status) $(rec "$D/acc" kworker nonce)"
 press a "$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')" 111; o=$(rd)
 eq "a forged nonce from an allowed id changes nothing" "alerted alerted" "$(rec "$D/acc" kworker status) $(rec "$D/acc" 4444 status)"
 press a "$IU" 111; o=$(rd); eq "the finding's id in place of the nonce does nothing" alerted "$(rec "$D/acc" kworker status)"
@@ -167,9 +199,14 @@ eq "a press on that message accepts that one" "accepted alerted" "$(rec "$D/acc"
 eq "and leaves the other two buttons, numbered as sent" "2 ✓ Expected (1) ✓ Expected (2)" "$(python3 -I -c 'import json,sys; k=json.loads(sys.argv[1].split(" ",1)[1])["reply_markup"]["inline_keyboard"]; print(len(k), k[0][0]["text"], k[1][0]["text"])' "$(tail -1 "$D/tg.log")")"
 
 echo "-- no allowlist"
-printf 'TELEGRAM_BOT_TOKEN=x\n' > "$D/comms-noadmin.env"; NE=$(rec "$D/est" forgotten nonce)
+printf 'TELEGRAM_BOT_TOKEN=x\nCOMMS_INBOUND_HMAC_KEY=test-inbound-hmac-secret\n' > "$D/comms-noadmin.env"; NE=$(rec "$D/est" forgotten nonce)
 press a "$NE" 111; o=$(rd --comms-env "$D/comms-noadmin.env"); rc=$?
 eq "refuses to run" 2 "$rc"; has "and says why" "no admin allowlist" "$o"
 eq "nothing applied" alerted "$(rec "$D/est" forgotten status)"
-o=$(rd); eq "the same press, read with the allowlist, works" accepted "$(rec "$D/est" forgotten status)"
+echo "-- no inbound hmac key"
+printf 'COMMS_ADMIN_IDS=111,222\nTELEGRAM_BOT_TOKEN=x\n' > "$D/comms-nokey.env"
+o=$(rd --comms-env "$D/comms-nokey.env"); rc=$?
+eq "refuses to run without inbound hmac key" 2 "$rc"; has "and says why (hmac)" "no inbound HMAC key" "$o"
+eq "nothing applied without hmac key" alerted "$(rec "$D/est" forgotten status)"
+o=$(rd); eq "the same press, read with the allowlist and hmac key, works" accepted "$(rec "$D/est" forgotten status)"
 echo "== $pass ok, $fail failed"; exit $(( fail > 0 ))
