@@ -134,18 +134,35 @@ geodeploy_as_owner() {
     geodeploy_run_as "${_GD_RUN_AS:-$GEODEPLOY_DEPLOY_USER}" "$@"
 }
 
+# Isolated python3 invocation: -I strips cwd, PYTHONPATH, and user site-packages,
+# and running from `/` ensures a deploy-user-owned checkout can never shadow stdlib
+# modules (e.g. json.py / yaml.py) when invoked by root.
+_gd_python3() {
+    (cd / && /usr/bin/python3 -I "$@")
+}
+
+_gd_abspath() {
+    local p="$1"
+    if [[ "$p" == /* ]]; then
+        printf '%s' "$p"
+    else
+        printf '%s/%s' "$(pwd)" "$p"
+    fi
+}
+
 # =============================================================================
 # YAML parsing — extract geodeploy.yaml into shell variables
 # =============================================================================
 geodeploy_parse_descriptor() {
-    local descriptor="$1"
+    local descriptor
+    descriptor="$(_gd_abspath "$1")"
 
     if [[ ! -f "$descriptor" ]]; then
         return 1
     fi
 
     local parsed
-    parsed=$(python3 -c "
+    parsed=$(_gd_python3 -c "
 import yaml, sys, json
 with open(sys.argv[1]) as f:
     d = yaml.safe_load(f) or {}
@@ -164,12 +181,12 @@ print(json.dumps({
 }))
 " "$descriptor" 2>/dev/null) || return 1
 
-    _GD_GROUP=$(echo "$parsed" | python3 -c "import sys,json; print(json.load(sys.stdin)['group'])")
-    _GD_SERVICE=$(echo "$parsed" | python3 -c "import sys,json; print(json.load(sys.stdin)['service'])")
-    _GD_DIRTY=$(echo "$parsed" | python3 -c "import sys,json; print(json.load(sys.stdin)['dirty'])")
-    _GD_BUILD_TYPE=$(echo "$parsed" | python3 -c "import sys,json; print(json.load(sys.stdin)['build_type'])")
-    _GD_BUILD_DIR=$(echo "$parsed" | python3 -c "import sys,json; print(json.load(sys.stdin)['build_dir'])")
-    _GD_BUILD_CMD=$(echo "$parsed" | python3 -c "import sys,json; print(json.load(sys.stdin)['build_cmd'])")
+    _GD_GROUP=$(echo "$parsed" | _gd_python3 -c "import sys,json; print(json.load(sys.stdin)['group'])")
+    _GD_SERVICE=$(echo "$parsed" | _gd_python3 -c "import sys,json; print(json.load(sys.stdin)['service'])")
+    _GD_DIRTY=$(echo "$parsed" | _gd_python3 -c "import sys,json; print(json.load(sys.stdin)['dirty'])")
+    _GD_BUILD_TYPE=$(echo "$parsed" | _gd_python3 -c "import sys,json; print(json.load(sys.stdin)['build_type'])")
+    _GD_BUILD_DIR=$(echo "$parsed" | _gd_python3 -c "import sys,json; print(json.load(sys.stdin)['build_dir'])")
+    _GD_BUILD_CMD=$(echo "$parsed" | _gd_python3 -c "import sys,json; print(json.load(sys.stdin)['build_cmd'])")
 
     return 0
 }
@@ -680,14 +697,15 @@ geodeploy_match_and_run() {
     local repo_dir="$1"
     local name="$2"
     local changed="$3"
-    local descriptor="${repo_dir}/geodeploy.yaml"
+    local descriptor
+    descriptor="$(_gd_abspath "${repo_dir}/geodeploy.yaml")"
     _GD_BUILT=0; _GD_BUILD_FAILED=0
 
     if [[ ! -f "$descriptor" ]]; then
         return 0
     fi
 
-    python3 -c "
+    _gd_python3 -c "
 import yaml, json, sys, fnmatch
 
 with open(sys.argv[1]) as f:
@@ -1547,13 +1565,15 @@ geodeploy_deploy_pro() {
     local entries name branch remote comp_type pro_dir label changed local_rev remote_rev count
 
     if [[ -r "$manifest" ]]; then
-        if entries=$(python3 -c "
+        local abs_manifest
+        abs_manifest="$(_gd_abspath "$manifest")"
+        if entries=$(_gd_python3 -c "
 import yaml, sys
 with open(sys.argv[1]) as f:
     d = yaml.safe_load(f) or {}
 for e in d.get('pro', []):
     print('|'.join(str(e.get(k, dflt)) for k, dflt in (('name', ''), ('branch', 'main'), ('remote', ''), ('type', ''))))
-" "$manifest" 2>/dev/null); then
+" "$abs_manifest" 2>/dev/null); then
             while IFS='|' read -r name branch remote comp_type; do
                 [[ -n "$name" && ( "$comp_type" == "gCore" || "$comp_type" == "gNode" ) ]] || continue
                 pro_dir="${pro_root}/${comp_type}/${name}"
@@ -1704,13 +1724,14 @@ geodeploy_pro_rebuild_daemon() {
 geodeploy_ensure_links() {
     local repo_dir="$1"
     local name="$2"
-    local descriptor="${repo_dir}/geodeploy.yaml"
+    local descriptor
+    descriptor="$(_gd_abspath "${repo_dir}/geodeploy.yaml")"
     local owner
     owner="$(geodeploy_checkout_owner "$repo_dir")"
 
     [[ ! -f "$descriptor" ]] && return 0
 
-    python3 -c "
+    _gd_python3 -c "
 import yaml, sys, json
 with open(sys.argv[1]) as f:
     d = yaml.safe_load(f) or {}
@@ -1721,8 +1742,8 @@ for link in d.get('links', []):
         print(json.dumps({'target': t, 'link': l}))
 " "$descriptor" 2>/dev/null | while read -r entry; do
         local target link link_path
-        target=$(echo "$entry" | python3 -c "import json,sys;print(json.load(sys.stdin)['target'])")
-        link=$(echo "$entry" | python3 -c "import json,sys;print(json.load(sys.stdin)['link'])")
+        target=$(echo "$entry" | _gd_python3 -c "import json,sys;print(json.load(sys.stdin)['target'])")
+        link=$(echo "$entry" | _gd_python3 -c "import json,sys;print(json.load(sys.stdin)['link'])")
         link_path="${repo_dir}/${link}"
 
         # The link stays inside the checkout and is made by its owner, never by root.

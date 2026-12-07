@@ -210,11 +210,11 @@ reembed_dim20_and_broadcast() {
         local ns="${GNODE_TOPOLOGY_NAMESPACE:-geodineum}" entity_json detected
         entity_json=$(REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -p "$port" --user gnode_daemon \
             HGET "{${ns}}:gnode:constellation:entities" "$site_id" 2>/dev/null)
-        detected=$(printf '%s' "$entity_json" | python3 -c 'import sys,json
+        detected=$(printf '%s' "$entity_json" | (cd / && /usr/bin/python3 -I -c 'import sys,json
 try:
     e=json.load(sys.stdin); sh=str(e.get("sh",""))
     print({"3.1":"web","3.2":"headless","3.3":"service"}.get(sh) or (e.get("m") or {}).get("type") or "")
-except Exception: print("")' 2>/dev/null)
+except Exception: print("")') 2>/dev/null)
         [[ -n "$detected" ]] && profile="$detected"
     fi
 
@@ -231,8 +231,8 @@ except Exception: print("")' 2>/dev/null)
         intent=$(REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -p "$port" --user gnode_daemon \
             HGET "{${ins}}:gnode:registrations" "$site_id" 2>/dev/null)
         if [[ -n "$intent" ]]; then
-            intent=$(printf '%s' "$intent" | NEW_ENV="$new_env" python3 -c 'import sys,json,os
-i=json.load(sys.stdin); i["environment"]=os.environ["NEW_ENV"]; print(json.dumps(i,separators=(",",":")))' 2>/dev/null) || intent=""
+            intent=$(printf '%s' "$intent" | (cd / && NEW_ENV="$new_env" /usr/bin/python3 -I -c 'import sys,json,os
+i=json.load(sys.stdin); i["environment"]=os.environ["NEW_ENV"]; print(json.dumps(i,separators=(",",":")))') 2>/dev/null) || intent=""
             if [[ -n "$intent" ]] && REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -p "$port" --user gnode_daemon \
                     HSET "{${ins}}:gnode:registrations" "$site_id" "$intent" >/dev/null 2>&1; then
                 log_success "Registration intent: environment → ${new_env}"
