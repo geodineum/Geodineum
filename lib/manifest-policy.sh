@@ -53,7 +53,7 @@ _policy_well_known_prefixes() {
 {${site_id}}:
 {${ecosystem}}:gnode:
 $( [[ "$ecosystem" == "geodineum" ]] && cat <<SHARED
-{default}:gcore:
+{default}:gcore:config:
 gnode:site:
 gnode:sites:
 gnode:routing:
@@ -83,7 +83,7 @@ policy_key_grant_form() {
     case "$p" in
         "{${ecosystem}}:gnode:heartbeat:"*":${site_id}:"*|"{geodineum}:gnode:heartbeat:"*":${site_id}:"*)
             printf '~%s' "$p" ;;
-        "{${ecosystem}}:gnode:"*|"{geodineum}:gnode:"*|"{default}:gcore:"*|gnode:site:*|gnode:sites:*|gnode:routing:*)
+        "{${ecosystem}}:gnode:"*|"{geodineum}:gnode:"*|"{default}:gcore:config:"*|gnode:site:*|gnode:sites:*|gnode:routing:*)
             printf '%%R~%s' "$p" ;;
         *)
             printf '~%s' "$p" ;;
@@ -133,10 +133,11 @@ policy_read_patterns() {
 }
 
 # ---- What a gCore site declares --------------------------------------------
-# Reads: its own runtime meta, the site list, the shared manager defaults. Writes: its consumer-group check
+# Reads: its own runtime meta, the site list, the shared manager config defaults (never the shared secrets:
+# each is one tenant's key). Writes: its consumer-group check
 # and its legacy error/cache/session keys. One pattern per line, uninterpolated.
 policy_site_consumes() {
-    printf '%s\n' 'gnode:site:{site_id}:meta' 'gnode:sites:registry' '{default}:gcore:*'
+    printf '%s\n' 'gnode:site:{site_id}:meta' 'gnode:sites:registry' '{default}:gcore:config:*'
 }
 policy_site_produces() {
     printf '%s\n' 'gnode:consumer_groups_verified:{site_id}:*' 'error:{site_id}:*' 'cache:{site_id}:*' 'session:{site_id}:*'
@@ -176,7 +177,7 @@ policy_compose_key_grants() {
         out+=("~{${site_id}}:gnode:*")
         out+=("%R~{${ecosystem}}:gnode:*")
         out+=("~{${ecosystem}}:gnode:heartbeat:*:${site_id}:*")
-        if [[ "$ecosystem" == "geodineum" ]]; then out+=("%R~{default}:gcore:*"); fi
+        if [[ "$ecosystem" == "geodineum" ]]; then out+=("%R~{default}:gcore:config:*"); fi
     fi
 
     if [[ $failed -gt 0 ]]; then

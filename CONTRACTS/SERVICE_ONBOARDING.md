@@ -44,9 +44,9 @@ the relay checks. A raw writer has none of that and shows up in nobody's audit.
   every regrant). Key patterns do not hide key names, so `SCAN` lists every tenant's
   keys: removing it from sites is planned work.
   Outside its own namespace a manifest may name only shared keys, granted read-only
-  (`{default}:gcore:*`, `gnode:site:*`, `gnode:sites:*`, `gnode:routing:*`) or its own
+  (`{default}:gcore:config:*`, `gnode:site:*`, `gnode:sites:*`, `gnode:routing:*`) or its own
   (`gnode:consumer_groups_verified:<id>:*`, `topology:<id>:*`, `template:<id>:*`);
-  `gnode:*`, `{default}:gnode:*`, `membership:*` and the environment buses
+  `gnode:*`, `{default}:gnode:*`, `{default}:gcore:*` (its `secrets:*` are one tenant's keys each), `membership:*` and the environment buses
   `{testing|staging|acceptance|production}:gnode:*` are refused. A WordPress site
   declares what its gCore runtime uses (`policy_site_consumes`/`policy_site_produces`).
 - **Three permission layers**, never conflated:

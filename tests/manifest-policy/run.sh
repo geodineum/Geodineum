@@ -28,10 +28,11 @@ n=$(policy_compose_key_grants "$D/legacy.yaml" site_a site_a geodineum 2>&1 >/de
 policy_compose_key_grants "$D/legacy.yaml" site_a site_a geodineum >/dev/null 2>&1 \
     && bad "the old uniform set still composes" || ok "the old uniform set is refused ($n patterns denied)"
 for p in 'gnode:*' 'gnode:endpoints' '{production}:gnode:*' '{default}:gnode:*' 'membership:*' 'topology:*' \
-         'topology:site_b:*' 'template:site_b:*' 'gnode:consumer_groups_verified:site_b:*'; do
+         'topology:site_b:*' 'template:site_b:*' 'gnode:consumer_groups_verified:site_b:*' \
+         '{default}:gcore:*' '{default}:gcore:secrets:*' '{default}:gcore:secrets:CapabilityManager'; do
     policy_validate_pattern "$p" site_a site_a geodineum 2>/dev/null && bad "admitted: $p" || ok "refused: $p"
 done
-for p in 'gnode:site:*' 'gnode:sites:registry' 'gnode:routing:*' '{default}:gcore:*' '{geodineum}:gnode:x'; do
+for p in 'gnode:site:*' 'gnode:sites:registry' 'gnode:routing:*' '{default}:gcore:config:*' '{geodineum}:gnode:x'; do
     [[ "$(policy_key_grant_form "$p" site_a geodineum)" == "%R~$p" ]] && ok "read-only form: $p" || bad "not read-only: $p"
 done
 for p in 'topology:site_a:*' 'template:site_a:*' 'gnode:consumer_groups_verified:site_a:*'; do
@@ -72,6 +73,7 @@ A HSET gnode:site:site_b:meta active_environment production >/dev/null
 A SADD gnode:sites:registry site_a site_b >/dev/null
 A HSET '{default}:gcore:config:CacheManager' default_ttl 3600 >/dev/null
 A HSET '{default}:gcore:secrets:CapabilityManager' link_secret shared-fallback >/dev/null
+A HSET '{site_b}:gcore:secrets:CapabilityManager' link_secret site-b-secret >/dev/null
 A HSET '{geodineum}:gnode:constellation:entities' site_a '{}' >/dev/null
 A SET gnode:endpoints untouched >/dev/null
 
@@ -83,7 +85,13 @@ yes_ OK SETEX gnode:consumer_groups_verified:site_a:node1 300 1
 yes_ 1 GET gnode:consumer_groups_verified:site_a:node1
 yes_ 3600 FCALL GCORE_MGR_CONFIG_HGETALL 0 site_a CacheManager
 yes_ 3600 FCALL GCORE_MGR_CONFIG_GET 0 site_a CacheManager default_ttl
-yes_ shared-fallback FCALL GCORE_MGR_SECRETS_GET 0 site_a CapabilityManager link_secret
+# A secret is one tenant's: a site with none of its own gets nothing, never the shared value (which would let it
+# mint the links, tokens and cookies every other site without one accepts). Its own round-trips.
+r=$(U FCALL GCORE_MGR_SECRETS_GET 0 site_a CapabilityManager link_secret)
+[[ $r != *shared-fallback* ]] && ok "no shared secret: GCORE_MGR_SECRETS_GET 0 site_a CapabilityManager link_secret -> ${r:-nil}" \
+    || bad "a site read the shared secret: GCORE_MGR_SECRETS_GET 0 site_a CapabilityManager link_secret -> $r"
+yes_ '' FCALL GCORE_MGR_SECRETS_SET 0 site_a CapabilityManager link_secret own-secret
+yes_ own-secret FCALL GCORE_MGR_SECRETS_GET 0 site_a CapabilityManager link_secret
 yes_ '' FCALL GCORE_MGR_CONFIG_SET 0 site_a CacheManager prefix site_a_
 yes_ '' FCALL GCORE_MGR_CONFIG_VERSION 0 site_a CacheManager
 yes_ OK FCALL GNODE_CACHE_SET 0 '{site_a}:cache:topology:site_a:discover:x' v 60 site_a
@@ -117,6 +125,9 @@ no_ membership:x SET membership:x 1
 no_ '{default}:gcore:config:CacheManager' HSET '{default}:gcore:config:CacheManager' default_ttl 1
 no_ '{default}:gcore:config:CacheManager' FCALL GCORE_MGR_CONFIG_SET 0 default CacheManager default_ttl 1
 no_ '{default}:gcore:secrets:CapabilityManager' FCALL GCORE_MGR_SECRETS_SET 0 default CapabilityManager link_secret x
+no_ '{default}:gcore:secrets:CapabilityManager' HGET '{default}:gcore:secrets:CapabilityManager' link_secret
+no_ '{default}:gcore:secrets:CapabilityManager' FCALL GCORE_MGR_SECRETS_GET 0 default CapabilityManager link_secret
+no_ '{site_b}:gcore:secrets:CapabilityManager' FCALL GCORE_MGR_SECRETS_GET 0 site_b CapabilityManager link_secret
 no_ '{site_b}:gcore:config:CacheManager' FCALL GCORE_MGR_CONFIG_SET 0 site_b CacheManager prefix x
 no_ '{geodineum}:gnode:constellation:entities' HDEL '{geodineum}:gnode:constellation:entities' site_a
 no_ '{geodineum}:gnode:heartbeat:staging:site_b:node1' SETEX '{geodineum}:gnode:heartbeat:staging:site_b:node1' 120 1
