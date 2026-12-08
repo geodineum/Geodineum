@@ -1,7 +1,15 @@
-# Hidden files/dirs — strict policy: keep them out
+# Hidden files/dirs — strict policy: keep them out (except repo metadata & GitHub CI)
 .*
 !.gitignore
 !.gitattributes
+!.github/
+.github/*
+!.github/workflows/
+!.github/workflows/**
+
+# Python bytecode
+__pycache__/
+*.pyc
 
 # Deployment-local overlay (never tracked)
 lib/geodeploy-extras.sh

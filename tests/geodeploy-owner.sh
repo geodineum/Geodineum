@@ -60,8 +60,16 @@ is "chmod-scripts sets a script's mode" "$(stat -c %a "$GEODINEUM_ROOT/Mine/real
 is "chmod-scripts does not follow a symlink" "$(stat -c %a "$SB/outside/target")" 600
 
 ln -s "$SB/outside/target" "$GEODINEUM_ROOT/Mine/.htaccess"; : > "$PRIV"
+_gd_priv() {
+    if [[ "$1" == /usr/bin/python3 && "${3:-}" == *safe-fs.py ]]; then
+        "$@" --dry-run --allow-unknown-ids | tee -a "$PRIV"
+    else
+        echo "$*" >> "$PRIV"
+    fi
+}
 geodeploy_fix_perms "$GEODINEUM_ROOT/Mine" "$GEODEPLOY_DEPLOY_USER" "$(id -gn)"
-is "fix_perms leaves a symlinked .htaccess alone" "$(grep -c '\.htaccess' "$PRIV")" 0
+is "fix_perms leaves a symlinked .htaccess alone" "$(grep -c -E '	.*/\.htaccess$|	.*/outside/target$' "$PRIV")" 0
+_gd_priv() { echo "$*" >> "$PRIV"; }
 
 sed 's/{{DEPLOY_USER}}/deployer/g' "$HERE/templates/sudoers-geodeploy.tpl" > "$SB/sudoers"
 is "the sudoers template holds only systemctl restart/reload/daemon-reload" \

@@ -147,7 +147,7 @@ geodeploy_fix_comms_signing_key || geodeploy_log "fix_comms_signing_key: FAILED 
 # 751: www-data traverses to theme symlinks, and through gNode to credentials via the .gnode symlink.
 _gd_own "${GEODINEUM_ROOT}" root geodineum
 _gd_mode "${GEODINEUM_ROOT}" 751
-[[ -d "${GEODINEUM_ROOT}/gNode" && ! -L "${GEODINEUM_ROOT}/gNode" ]] && chmod 751 "${GEODINEUM_ROOT}/gNode" 2>/dev/null || true
+[[ -d "${GEODINEUM_ROOT}/gNode" && ! -L "${GEODINEUM_ROOT}/gNode" ]] && _gd_mode "${GEODINEUM_ROOT}/gNode" 751 || true
 
 geodeploy_fix_log_perms "/var/log/geodineum" || geodeploy_log "fix_log_perms: FAILED (continuing)"
 
@@ -215,4 +215,6 @@ else
     date '+%Y-%m-%d %H:%M:%S' > "${GEODEPLOY_LOG_DIR}/.last-success" 2>/dev/null || true
 fi
 
-chown root:geodineum "$GEODEPLOY_LOG" "${GEODEPLOY_LOG_DIR}/.last-success" "${GEODEPLOY_LOG_DIR}/.orchestrator.lock" 2>/dev/null || true
+_gd_own "$GEODEPLOY_LOG" root geodineum --anchor "$GEODEPLOY_LOG_DIR"
+_gd_own "${GEODEPLOY_LOG_DIR}/.last-success" root geodineum --anchor "$GEODEPLOY_LOG_DIR"
+_gd_own "${GEODEPLOY_LOG_DIR}/.orchestrator.lock" root geodineum --anchor "$GEODEPLOY_LOG_DIR"

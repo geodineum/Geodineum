@@ -26,10 +26,23 @@
 set -uo pipefail
 
 PROFILE="standard"; TEST_SITE=""; KEEP_DATA="false"; DESTROY="false"; KEEP_GOING="false"
-PROTECTED_MARKER="/etc/geodineum/protected-host"   # created on every host this test must never wipe
+PROTECTED_MARKER="/etc/geodineum/protected-host"        # created on every host this test must never wipe
+PROTECTED_HOSTS_FILE="/etc/geodineum/protected-hosts"   # optional newline-delimited list of protected hostnames
 protected_host() {
     local marker="${1:-$PROTECTED_MARKER}" host="${2:-$(hostname 2>/dev/null || echo unknown)}"
-    [[ -e "$marker" || "$host" == "aesir-solutions" ]]
+    local hosts_file="${3:-$PROTECTED_HOSTS_FILE}"
+    [[ -e "$marker" ]] && return 0
+    if [[ -n "${GEODINEUM_PROTECTED_HOSTS:-}" ]]; then
+        local h _ph=()
+        IFS=',' read -ra _ph <<< "$GEODINEUM_PROTECTED_HOSTS"
+        for h in "${_ph[@]}"; do
+            [[ -n "$h" && "$h" == "$host" ]] && return 0
+        done
+    fi
+    if [[ -r "$hosts_file" ]]; then
+        grep -qxF -- "$host" "$hosts_file" 2>/dev/null && return 0
+    fi
+    return 1
 }
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -52,7 +65,7 @@ esac; done
 # ---- safety guards -------------------------------------------------------
 [[ $EUID -eq 0 ]] || die "must run as root"
 HOST="$(hostname 2>/dev/null || echo unknown)"
-protected_host && die "REFUSING on '$HOST': a protected production host ($PROTECTED_MARKER, or its old name). This test wipes Geodineum entirely."
+protected_host && die "REFUSING on '$HOST': a protected production host ($PROTECTED_MARKER, $PROTECTED_HOSTS_FILE, or GEODINEUM_PROTECTED_HOSTS). This test wipes Geodineum entirely."
 [[ "$DESTROY" == "true" ]] || die "this ERASES all Geodineum state. Re-run with --destroy on a THROWAWAY box only."
 for f in "$REPO_DIR/install.sh" "$REPO_DIR/uninstall.sh" "$REPO_DIR/scripts/ecosystem-smoke-test.sh"; do
     [[ -f "$f" ]] || die "missing required script: $f"

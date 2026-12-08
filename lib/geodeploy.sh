@@ -767,7 +767,11 @@ for action in sorted(matched_actions):
                 geodeploy_action_service_install "$repo_dir" "$name" "$changed"
                 ;;
             chmod-scripts)
-                find "$repo_dir" -type f -name "*.sh" -exec chmod 750 {} + 2>/dev/null
+                local _sf_helper
+                if _sf_helper="$(_gd_safe_fs_path)"; then
+                    geodeploy_as_owner /usr/bin/python3 -I "$_sf_helper" mode-tree "$repo_dir" 750 \
+                        --type f --include-name '*.sh' --prune-name .git 2>/dev/null || true
+                fi
                 geodeploy_log "${name}: chmod-scripts"
                 ;;
             custom)
@@ -782,11 +786,15 @@ for action in sorted(matched_actions):
 }
 
 # =============================================================================
-# Privileged operations — quiet, guarded, batched
+# Privileged operations — kernel-enforced FD-relative traversal (safe-fs.py)
 # =============================================================================
-# No sudo when root; act only on drifted paths; batch with `-exec … +`.
+# Every tree walk and ownership/mode/ACL/immutable mutation runs through
+# lib/safe-fs.py via `python3 -I` from `/`, using O_NOFOLLOW + openat()
+# component-by-component descent and fchown()/fchmod()/ioctl() on the opened
+# file descriptor. No path string is ever handed to chown/chmod/chattr/tee/
+# setfacl inside an untrusted or writable tree.
 
-# argv prefix for `find -exec`, which cannot call a shell function; empty when root.
+# argv prefix for legacy callers; empty when root.
 if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     _GD_PRIV_ARGV=()
 else
@@ -801,6 +809,32 @@ _gd_priv() {
     fi
 }
 
+# Locate the trusted safe-fs.py helper. When running as root, refuse a symlink
+# or any copy not owned by root; never fall back to path-based find|xargs.
+_gd_safe_fs_path() {
+    local cand
+    for cand in "${_GEODEPLOY_LIB_DIR}/safe-fs.py" "/usr/local/lib/geodineum/safe-fs.py"; do
+        if [[ -f "$cand" && ! -L "$cand" ]]; then
+            if [[ "${EUID:-$(id -u)}" -eq 0 && "$(_gd_owner_of "$cand")" != root ]]; then
+                geodeploy_log "SAFE-FS: REFUSED non-root helper ${cand}"
+                continue
+            fi
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+_gd_safe_fs() {
+    local helper
+    helper="$(_gd_safe_fs_path)" || {
+        geodeploy_log "SAFE-FS: ERROR safe-fs.py helper missing — refusing insecure path-based fallback"
+        return 1
+    }
+    (cd / && _gd_priv /usr/bin/python3 -I "$helper" "$@")
+}
+
 # Paths corrected this run, with a sample so a recurring count can be traced to its rule.
 _GD_PERM_FIXES=0
 _GD_PERM_SAMPLE=""
@@ -813,73 +847,120 @@ _gd_note_fix() {
     fi
 }
 
-# Assert owner:group on one path when it differs; an unreadable stat still chowns.
+# Record fixed paths printed by safe-fs.py --print-fixed (`[DRY ]<action>\t<path>`).
+_gd_record_safe_fs_fixes() {
+    local label="$1" line path
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        path="${line#*$'\t'}"
+        [[ -n "$path" ]] && _gd_note_fix "${path}(${label})"
+    done
+}
+
+# Translate either native safe-fs.py flags (--type, --prune-rel, ...) or legacy
+# find predicates (-type, -mindepth, -maxdepth, -not -name, -name, -not -path)
+# from overlays into safe-fs.py argv in the caller's `_sf_args` array.
+_gd_translate_tree_args() {
+    local root="${1%/}"; shift
+    _sf_args=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --anchor|--type|--mindepth|--maxdepth|--prune-rel|--prune-name|--exclude-rel|--exclude-name|--include-name|--include-rel|--also-group)
+                _sf_args+=("$1" "$2"); shift 2 ;;
+            --lchown-symlinks|--shebang|--elf|--dry-run|--allow-unknown-ids)
+                _sf_args+=("$1"); shift ;;
+            -type)
+                _sf_args+=(--type "$2"); shift 2 ;;
+            -mindepth)
+                _sf_args+=(--mindepth "$2"); shift 2 ;;
+            -maxdepth)
+                _sf_args+=(--maxdepth "$2"); shift 2 ;;
+            -name)
+                _sf_args+=(--include-name "$2"); shift 2 ;;
+            -not|'!')
+                case "${2:-}" in
+                    -name)
+                        _sf_args+=(--exclude-name "$3"); shift 3 ;;
+                    -type)
+                        # symlinks are always skipped by default in safe-fs.py
+                        shift 3 ;;
+                    -path)
+                        local pat="$3"
+                        if [[ "$pat" == '*/.git/*' || "$pat" == '*/.git*' ]]; then
+                            _sf_args+=(--prune-name .git)
+                        elif [[ "$pat" == '*/target/*' || "$pat" == '*/target*' ]]; then
+                            _sf_args+=(--prune-name target)
+                        elif [[ "$pat" == "${root}/"* ]]; then
+                            local rel="${pat#${root}/}"
+                            rel="${rel%/\*}"
+                            _sf_args+=(--exclude-rel "$rel")
+                        fi
+                        shift 3 ;;
+                    *)
+                        shift ;;
+                esac ;;
+            *)
+                shift ;;
+        esac
+    done
+}
+
+# Assert owner:group on one path via O_NOFOLLOW FD when it differs.
 _gd_own() {
-    local path="$1" owner="$2" group="$3" cur
-    [[ -e "$path" ]] || return 0
-    cur=$(stat -c '%U:%G' "$path" 2>/dev/null)
-    [[ -n "$cur" && "$cur" == "${owner}:${group}" ]] && return 0
-    _gd_priv /usr/bin/chown -h "${owner}:${group}" "$path" 2>/dev/null || true
-    _gd_note_fix "${path}(own)"
+    local path="$1" owner="$2" group="$3"; shift 3
+    [[ -e "$path" || -L "$path" ]] || return 0
+    local out
+    out="$(_gd_safe_fs own "$path" "${owner}:${group}" --print-fixed "$@" 2>/dev/null)" || true
+    [[ -n "$out" ]] && _gd_record_safe_fs_fixes "own" <<< "$out"
     return 0
 }
 
-# Assert mode on ONE path, only when it differs. Takes 640 or 0640 alike.
+# Assert mode on ONE path via O_NOFOLLOW FD when it differs. Never follows symlinks.
 _gd_mode() {
-    local path="$1" mode="$2" cur
-    [[ -e "$path" ]] || return 0
-    cur=$(stat -c '%a' "$path" 2>/dev/null)
-    if [[ -n "$cur" ]] && (( 8#$cur == 8#$mode )); then
-        return 0
-    fi
-    _gd_priv /usr/bin/chmod "$mode" "$path" 2>/dev/null || true
-    _gd_note_fix "${path}(mode ${mode})"
+    local path="$1" mode="$2"; shift 2
+    [[ -e "$path" && ! -L "$path" ]] || return 0
+    local out
+    out="$(_gd_safe_fs mode "$path" "$mode" --print-fixed "$@" 2>/dev/null)" || true
+    [[ -n "$out" ]] && _gd_record_safe_fs_fixes "mode ${mode}" <<< "$out"
     return 0
 }
 
-# Extra find predicates follow the group; chown -h because find tests a symlink's own owner.
+# FD-relative recursive ownership convergence. Extra args accept safe-fs.py flags
+# (or legacy find predicates from overlays).
 _gd_own_tree() {
     local root="$1" owner="$2" group="$3"; shift 3
-    [[ -d "$root" ]] || return 0
-    # read -d '' rather than mapfile -d '', which silently yields nothing before bash 4.4.
-    local -a drifted=()
-    local _p
-    while IFS= read -r -d '' _p; do drifted+=("$_p"); done \
-        < <(find "$root" "$@" \( ! -user "$owner" -o ! -group "$group" \) -print0 2>/dev/null)
-    (( ${#drifted[@]} )) || return 0
-    printf '%s\0' "${drifted[@]}" \
-        | xargs -0r "${_GD_PRIV_ARGV[@]}" /usr/bin/chown -h "${owner}:${group}" 2>/dev/null || true
-    for _p in "${drifted[@]}"; do _gd_note_fix "${_p}(own ${owner}:${group})"; done
+    [[ -d "$root" && ! -L "$root" ]] || return 0
+    local -a _sf_args=()
+    _gd_translate_tree_args "$root" "$@"
+    local out
+    out="$(_gd_safe_fs own-tree "$root" "${owner}:${group}" --print-fixed "${_sf_args[@]}" 2>/dev/null)" || true
+    [[ -n "$out" ]] && _gd_record_safe_fs_fixes "own ${owner}:${group}" <<< "$out"
     return 0
 }
 
-# Numeric chmod never clears setgid on a directory: assert 2750, not 750, on setgid dirs.
+# FD-relative recursive mode convergence. Numeric chmod asserts exact bits (e.g. 2750 on setgid dirs).
 _gd_mode_tree() {
     local root="$1" mode="$2"; shift 2
-    [[ -d "$root" ]] || return 0
-    local -a drifted=()
-    local _p
-    while IFS= read -r -d '' _p; do drifted+=("$_p"); done \
-        < <(find "$root" "$@" ! -perm "$mode" -print0 2>/dev/null)
-    (( ${#drifted[@]} )) || return 0
-    printf '%s\0' "${drifted[@]}" \
-        | xargs -0r "${_GD_PRIV_ARGV[@]}" /usr/bin/chmod "$mode" 2>/dev/null || true
-    for _p in "${drifted[@]}"; do _gd_note_fix "${_p}(mode ${mode})"; done
+    [[ -d "$root" && ! -L "$root" ]] || return 0
+    local -a _sf_args=()
+    _gd_translate_tree_args "$root" "$@"
+    local out
+    out="$(_gd_safe_fs mode-tree "$root" "$mode" --print-fixed "${_sf_args[@]}" 2>/dev/null)" || true
+    [[ -n "$out" ]] && _gd_record_safe_fs_fixes "mode ${mode}" <<< "$out"
     return 0
 }
 
 # Only the owner may write build output and git metadata: every site pool is in the group, runs these binaries and
-# deploys from these objects.
+# deploys from these objects. Strictly FD-relative via safe-fs.py.
 _gd_strip_group_write() {
-    local root="$1"
+    local root="$1"; shift
     [[ -d "$root" && ! -L "$root" ]] || return 0
-    local -a w=()
-    local _p
-    while IFS= read -r -d '' _p; do w+=("$_p"); done \
-        < <(find "$root" ! -type l \( -perm -g+w -o -perm -o+w \) -print0 2>/dev/null)
-    (( ${#w[@]} )) || return 0
-    printf '%s\0' "${w[@]}" | xargs -0r "${_GD_PRIV_ARGV[@]}" /usr/bin/chmod g-w,o-w 2>/dev/null || true
-    _gd_note_fix "${root}(group write removed from ${#w[@]})"
+    local out count=0
+    out="$(_gd_safe_fs mode-tree "$root" "g-w,o-w" --print-fixed "$@" 2>/dev/null)" || true
+    if [[ -n "$out" ]]; then
+        count=$(printf '%s\n' "$out" | grep -c . || echo 0)
+        (( count > 0 )) && _gd_note_fix "${root}(group write removed from ${count})"
+    fi
     return 0
 }
 
@@ -894,40 +975,34 @@ geodeploy_fix_perms() {
     # A missing group makes the chown below silently no-op.
     getent group "$group" >/dev/null 2>&1 || _gd_priv /usr/sbin/groupadd --system "$group" 2>/dev/null || true
 
-    if ! _gd_priv /usr/bin/chown -R "${owner}:${group}" "$repo_dir" 2>/dev/null; then
-        geodeploy_log "PERMS WARNING: chown -R ${owner}:${group} ${repo_dir} failed. Tree NOT converged."
+    if ! _gd_safe_fs own-tree "$repo_dir" "${owner}:${group}" --lchown-symlinks 2>/dev/null; then
+        geodeploy_log "PERMS WARNING: safe-fs own-tree ${owner}:${group} ${repo_dir} failed. Tree NOT converged."
     fi
 
     # setgid so files git creates inherit the repo group; cargo's target/ manages its own modes.
-    _gd_mode_tree "$repo_dir" 2750 -type d -not -path '*/.git/*' -not -path '*/target/*'
+    _gd_mode_tree "$repo_dir" 2750 --type d --prune-name .git --prune-name target
 
-    _gd_mode_tree "$repo_dir" 640 -type f -not -path '*/.git/*' -not -path '*/target/*' \
-        -not -name '.htaccess' -not -name 'nginx-deny.conf' -not -name '*.sh' -not -name '*.bash'
+    _gd_mode_tree "$repo_dir" 640 --type f --prune-name .git --prune-name target \
+        --exclude-name '.htaccess' --exclude-name 'nginx-deny.conf' --exclude-name '*.sh' --exclude-name '*.bash'
 
-    _gd_mode_tree "$repo_dir" 750 -type f -name '*.sh' -not -path '*/.git/*'
-    _gd_mode_tree "$repo_dir" 750 -type f -name '*.bash' -not -path '*/.git/*'
+    _gd_mode_tree "$repo_dir" 750 --type f --include-name '*.sh' --include-name '*.bash' --prune-name .git
 
-    # Extensionless scripts, found by shebang: repo root CLIs, scripts/, bin/.
+    # Extensionless scripts, found by shebang directly on the O_NOFOLLOW FD: repo root CLIs, scripts/, bin/.
     for script_dir in "${repo_dir}" "${repo_dir}/scripts" "${repo_dir}/bin"; do
-        [[ -d "$script_dir" ]] || continue
+        [[ -d "$script_dir" && ! -L "$script_dir" ]] || continue
         local _depth=2
         [[ "$script_dir" == "$repo_dir" ]] && _depth=1
-        find "$script_dir" -maxdepth "$_depth" -type f -not -path '*/.git/*' ! -perm 750 \
-            -exec sh -c 'for f; do
-                    case $(head -c 2 "$f" 2>/dev/null) in "#!") chmod 750 "$f" 2>/dev/null ;; esac
-                done' _ {} + 2>/dev/null
+        _gd_mode_tree "$script_dir" 750 --anchor "$repo_dir" --type f --maxdepth "$_depth" \
+            --prune-name .git --shebang
     done
 
-    if [[ -d "${repo_dir}/.git" ]]; then
-        _gd_priv /usr/bin/chown -R "${owner}:${group}" "${repo_dir}/.git" 2>/dev/null
-    fi
-    _gd_strip_group_write "${repo_dir}/.git"
+    _gd_strip_group_write "${repo_dir}/.git" --anchor "$repo_dir"
 
     # Apache (www-data) must read these or it fails closed with 403.
     for deny_file in "${repo_dir}/.htaccess" "${repo_dir}/nginx-deny.conf"; do
         if [[ -f "$deny_file" && ! -L "$deny_file" ]]; then
-            _gd_own "$deny_file" root www-data
-            _gd_mode "$deny_file" 640
+            _gd_own "$deny_file" root www-data --anchor "$repo_dir"
+            _gd_mode "$deny_file" 640 --anchor "$repo_dir"
         fi
     done
 
@@ -936,28 +1011,30 @@ geodeploy_fix_perms() {
     repo_name=$(basename "$repo_dir")
     case "$repo_name" in
         gNode|gNode-Client)
-            _gd_priv /usr/bin/chmod 751 "$repo_dir" 2>/dev/null
+            _gd_mode "$repo_dir" 751
             ;;
     esac
 }
 
-# Restore the execute bit on Rust release binaries, found by ELF magic.
+# Restore the execute bit on Rust release binaries, found by ELF magic directly on the O_NOFOLLOW FD.
 geodeploy_fix_binaries() {
     local repo_dir="$1"
     local name="$2"
-    local _t
-    while IFS= read -r -d '' _t; do _gd_strip_group_write "$_t"; done \
-        < <(find "$repo_dir" -maxdepth 3 -type d -name target -not -path '*/.git/*' -print0 2>/dev/null)
+    local _t _repo_group
+    while IFS= read -r -d '' _t; do
+        _gd_strip_group_write "$_t" --anchor "$repo_dir"
+    done < <(find "$repo_dir" -maxdepth 3 -type d -name target -not -path '*/.git/*' -print0 2>/dev/null)
 
-    while IFS= read -r -d '' bin_path; do
-        if [[ "$(head -c 4 "$bin_path" 2>/dev/null)" == $'\x7fELF' ]]; then
-            chmod 750 "$bin_path" 2>/dev/null
-            _gd_own "$bin_path" "$(stat -c %U "$bin_path")" "$(stat -c %G "$repo_dir")"
-        fi
-    done < <(find "$repo_dir" -type f -path '*/target/release/*' \
-        -not -path '*/deps/*' -not -path '*/build/*' \
-        -not -path '*/.fingerprint/*' -not -path '*/incremental/*' \
-        -not -name '*.d' -not -name '*.rlib' -print0 2>/dev/null)
+    _repo_group="$(stat -c %G "$repo_dir" 2>/dev/null || true)"
+    local -a _grp_flag=()
+    [[ -n "$_repo_group" ]] && _grp_flag=(--also-group "$_repo_group")
+    local out
+    out="$(_gd_safe_fs mode-tree "$repo_dir" 0750 --type f --elf "${_grp_flag[@]}" \
+        --include-rel 'target/release/*' --include-rel '*/target/release/*' \
+        --prune-name .git --prune-name deps --prune-name build \
+        --prune-name .fingerprint --prune-name incremental \
+        --exclude-name '*.d' --exclude-name '*.rlib' --print-fixed 2>/dev/null)" || true
+    [[ -n "$out" ]] && _gd_record_safe_fs_fixes "bin 0750" <<< "$out"
 }
 
 # The backup service writes these as gnode.
@@ -966,8 +1043,8 @@ geodeploy_fix_bak_dirs() {
 
     for writable_dir in "${repo_dir}/backups" "${repo_dir}/logs"; do
         if [[ -d "$writable_dir" && ! -L "$writable_dir" ]]; then
-            _gd_priv /usr/bin/chown -R gnode:gnode "$writable_dir" 2>/dev/null
-            chmod 750 "$writable_dir" 2>/dev/null
+            _gd_own_tree "$writable_dir" gnode gnode --anchor "$repo_dir"
+            _gd_mode "$writable_dir" 750 --anchor "$repo_dir"
         fi
     done
 }
@@ -978,9 +1055,9 @@ geodeploy_fix_comms_dirs() {
 
     for writable_dir in "${repo_dir}/.gnode" "${repo_dir}/logs"; do
         [[ -L "$writable_dir" ]] && continue
-        _gd_priv /usr/bin/mkdir -p "$writable_dir" 2>/dev/null
-        _gd_priv /usr/bin/chown -R geodineum-comms:geodineum-comms "$writable_dir" 2>/dev/null
-        _gd_priv /usr/bin/chmod 2750 "$writable_dir" 2>/dev/null
+        _gd_safe_fs mkdir-safe "$writable_dir" --anchor "$repo_dir" --owner geodineum-comms:geodineum-comms --mode 2750 2>/dev/null || true
+        _gd_own_tree "$writable_dir" geodineum-comms geodineum-comms --anchor "$repo_dir"
+        _gd_mode "$writable_dir" 2750 --anchor "$repo_dir"
     done
 }
 
@@ -989,12 +1066,12 @@ geodeploy_fix_gnode_dirs() {
     local repo_dir="$1"
 
     if [[ ! -L "${repo_dir}/logs" ]]; then
-        _gd_priv /usr/bin/mkdir -p "${repo_dir}/logs" 2>/dev/null
-        _gd_priv /usr/bin/chown -R gnode:gnode "${repo_dir}/logs" 2>/dev/null
-        _gd_priv /usr/bin/chmod 2750 "${repo_dir}/logs" 2>/dev/null
+        _gd_safe_fs mkdir-safe "${repo_dir}/logs" --anchor "$repo_dir" --owner gnode:gnode --mode 2750 2>/dev/null || true
+        _gd_own_tree "${repo_dir}/logs" gnode gnode --anchor "$repo_dir"
+        _gd_mode "${repo_dir}/logs" 2750 --anchor "$repo_dir"
     fi
 
-    if [[ ! -e "${repo_dir}/.gnode" ]]; then
+    if [[ ! -e "${repo_dir}/.gnode" && ! -L "${repo_dir}/.gnode" ]]; then
         _gd_priv /usr/bin/ln -s /etc/geodineum/credentials "${repo_dir}/.gnode" 2>/dev/null
     fi
 }
@@ -1097,7 +1174,7 @@ geodeploy_ensure_helper_libs() {
     fi
     _gd_priv /usr/bin/install -d -m 0755 -o root -g root "$dst" 2>/dev/null
     local _helper
-    for _helper in bootstrap-loader.sh common.sh cli-helpers.sh manifest-registry.sh manifest-policy.sh manifest-install.sh assert-env-readable.sh; do
+    for _helper in bootstrap-loader.sh common.sh cli-helpers.sh manifest-registry.sh manifest-policy.sh manifest-install.sh assert-env-readable.sh safe-fs.py; do
         [[ -f "${src}/${_helper}" && ! -L "${src}/${_helper}" ]] || continue
         if [[ "$(_gd_owner_of "${src}/${_helper}")" != root ]]; then
             geodeploy_log "ensure_helper_libs: WARN skipped ${_helper} (not owned by root)"
@@ -1148,26 +1225,34 @@ geodeploy_harden_wp_site() {
     [ -f "${wp_root}/wp-config.php" ] || return 0
 
     # 1. Source; the writable dirs (node and contents) and .htaccess belong to the later steps.
-    _gd_own_tree "$wp_root" "${GEODEPLOY_DEPLOY_USER}" www-data -not -name '.htaccess' \
-        -not -path "${wp_root}/wp-content/uploads"    -not -path "${wp_root}/wp-content/uploads/*" \
-        -not -path "${wp_root}/wp-content/cache"      -not -path "${wp_root}/wp-content/cache/*" \
-        -not -path "${wp_root}/wp-content/upgrade"    -not -path "${wp_root}/wp-content/upgrade/*" \
-        -not -path "${wp_root}/wp-content/wflogs"     -not -path "${wp_root}/wp-content/wflogs/*" \
-        -not -path "${wp_root}/wp-content/gcore-logs" -not -path "${wp_root}/wp-content/gcore-logs/*"
-    _gd_mode_tree "$wp_root" 750 -type d \
-        -not -path '*/uploads/*' -not -path '*/cache/*' -not -path '*/upgrade/*' -not -path '*/wflogs/*' -not -path '*/gcore-logs/*' \
-        -not -path "${wp_root}/wp-content/uploads" -not -path "${wp_root}/wp-content/cache" -not -path "${wp_root}/wp-content/upgrade" \
-        -not -path "${wp_root}/wp-content/wflogs" -not -path "${wp_root}/wp-content/gcore-logs"
-    _gd_mode_tree "$wp_root" 640 -type f -not -name '.htaccess' \
-        -not -path '*/uploads/*' -not -path '*/cache/*' -not -path '*/upgrade/*' -not -path '*/wflogs/*' -not -path '*/gcore-logs/*'
+    _gd_own_tree "$wp_root" "${GEODEPLOY_DEPLOY_USER}" www-data \
+        --anchor "$site_dir" --exclude-name '.htaccess' \
+        --prune-rel 'wp-content/uploads' \
+        --prune-rel 'wp-content/cache' \
+        --prune-rel 'wp-content/upgrade' \
+        --prune-rel 'wp-content/wflogs' \
+        --prune-rel 'wp-content/gcore-logs'
+    _gd_mode_tree "$wp_root" 750 --anchor "$site_dir" --type d \
+        --prune-rel 'wp-content/uploads' \
+        --prune-rel 'wp-content/cache' \
+        --prune-rel 'wp-content/upgrade' \
+        --prune-rel 'wp-content/wflogs' \
+        --prune-rel 'wp-content/gcore-logs'
+    _gd_mode_tree "$wp_root" 640 --anchor "$site_dir" --type f --exclude-name '.htaccess' \
+        --prune-rel 'wp-content/uploads' \
+        --prune-rel 'wp-content/cache' \
+        --prune-rel 'wp-content/upgrade' \
+        --prune-rel 'wp-content/wflogs' \
+        --prune-rel 'wp-content/gcore-logs'
 
-    # A site on its own pool: its user owns the writable dirs and reads the rest through an ACL.
+    # A site on its own pool: its user owns the writable dirs and reads the rest through an FD-relative ACL.
     local _wr_owner=www-data
     if declare -F site_pool_owner_for >/dev/null; then
         _wr_owner="$(site_pool_owner_for "$site_dir" || true)"
         if [[ -n "$_wr_owner" ]] && id "$_wr_owner" >/dev/null 2>&1; then
             getfacl -cp "$wp_root" 2>/dev/null | grep -c "^user:${_wr_owner}:r" >/dev/null \
-                || find "$site_dir" -not -type l -not -name .htaccess -exec setfacl -m "u:${_wr_owner}:rX" {} + 2>/dev/null || true
+                || _gd_safe_fs setfacl-tree "$site_dir" --acl-op m --spec "u:${_wr_owner}:rX" \
+                    --exclude-name '.htaccess' 2>/dev/null || true
         else
             _wr_owner=www-data
         fi
@@ -1176,63 +1261,52 @@ geodeploy_harden_wp_site() {
     [[ "$_wr_owner" != www-data ]] && _wr_dmode=2750
 
     # 2. Writable dirs: www-data, or the site's own user when it runs its own pool.
+    #    Every descent is anchored at $wp_root with O_DIRECTORY|O_NOFOLLOW (zero TOCTOU).
     for writable_dir in \
         "${wp_root}/wp-content/uploads" \
         "${wp_root}/wp-content/cache" \
         "${wp_root}/wp-content/upgrade" \
         "${wp_root}/wp-content/gcore-logs" \
         "${wp_root}/wp-content/wflogs"; do
-        if [[ -d "$writable_dir" ]]; then
-            _gd_own_tree "$writable_dir" "$_wr_owner" www-data -not -name '.htaccess' -not -type l
-            _gd_mode_tree "$writable_dir" "$_wr_dmode" -type d
-            _gd_mode_tree "$writable_dir" 640 -type f -not -name '.htaccess'
+        if [[ -d "$writable_dir" && ! -L "$writable_dir" ]]; then
+            _gd_own_tree "$writable_dir" "$_wr_owner" www-data --anchor "$wp_root" --exclude-name '.htaccess'
+            _gd_mode_tree "$writable_dir" "$_wr_dmode" --anchor "$wp_root" --type d
+            _gd_mode_tree "$writable_dir" 640 --anchor "$wp_root" --type f --exclude-name '.htaccess'
         fi
     done
 
-    # 3. PHP execution blocker in writable dirs (immutable)
+    # 3. PHP execution blocker in writable dirs (FD-relative write + fchown/fchmod + FS_IMMUTABLE_FL ioctl)
     for writable_dir in \
         "${wp_root}/wp-content/uploads" \
         "${wp_root}/wp-content/gcore-logs" \
         "${wp_root}/wp-content/cache"; do
-        if [[ -d "$writable_dir" ]]; then
+        if [[ -d "$writable_dir" && ! -L "$writable_dir" ]]; then
             local htaccess="${writable_dir}/.htaccess"
-            # Rewrite only on a content difference, so file-integrity baselines stay quiet.
-            if [[ "$(cat "$htaccess" 2>/dev/null)" != "$_GEODEPLOY_PHP_BLOCK" ]]; then
-                _gd_priv /usr/bin/chattr -i "$htaccess" 2>/dev/null || true
-                echo "$_GEODEPLOY_PHP_BLOCK" | _gd_priv /usr/bin/tee "$htaccess" > /dev/null 2>&1
-                _gd_own "$htaccess" root www-data
-                _gd_mode "$htaccess" 640
-                _gd_priv /usr/bin/chattr +i "$htaccess" 2>/dev/null || true
-            elif ! lsattr -d "$htaccess" 2>/dev/null | cut -d' ' -f1 | grep -c i >/dev/null; then
-                _gd_own "$htaccess" root www-data
-                _gd_mode "$htaccess" 640
-                _gd_priv /usr/bin/chattr +i "$htaccess" 2>/dev/null || true
-            fi
+            local _ht_out
+            _ht_out="$(printf '%s\n' "$_GEODEPLOY_PHP_BLOCK" \
+                | _gd_safe_fs write-immutable "$htaccess" root:www-data 0640 \
+                    --anchor "$wp_root" --content-stdin --immutable --print-fixed 2>/dev/null)" || true
+            [[ -n "$_ht_out" ]] && _gd_record_safe_fs_fixes "htaccess immutable" <<< "$_ht_out"
         fi
     done
 
-    # 4. Root .htaccess: root:www-data 640, immutable; unlocked only when it drifted.
-    if [[ -f "${wp_root}/.htaccess" ]]; then
+    # 4. Root .htaccess: root:www-data 640, immutable; unlocked only when it drifted (FD-relative).
+    if [[ -f "${wp_root}/.htaccess" && ! -L "${wp_root}/.htaccess" ]]; then
         local _root_ht="${wp_root}/.htaccess"
-        local _ht_state _ht_immutable=0
-        _ht_state=$(stat -c '%U:%G %a' "$_root_ht" 2>/dev/null)
-        lsattr -d "$_root_ht" 2>/dev/null | cut -d' ' -f1 | grep -c i >/dev/null && _ht_immutable=1
-        if [[ "$_ht_state" != "root:www-data 640" || "$_ht_immutable" -eq 0 ]]; then
-            _gd_priv /usr/bin/chattr -i "$_root_ht" 2>/dev/null || true
-            _gd_own "$_root_ht" root www-data
-            _gd_mode "$_root_ht" 640
-            _gd_priv /usr/bin/chattr +i "$_root_ht" 2>/dev/null || true
-        fi
+        local _rht_out
+        _rht_out="$(_gd_safe_fs write-immutable "$_root_ht" root:www-data 0640 \
+            --anchor "$site_dir" --immutable --print-fixed 2>/dev/null)" || true
+        [[ -n "$_rht_out" ]] && _gd_record_safe_fs_fixes "htaccess immutable" <<< "$_rht_out"
     fi
 
     # 5. .geodineum/ config (beside WordPress or at the site root): www-data reads, never writes.
     local _gdir
     for _gdir in "${wp_root}/.geodineum" "${site_dir}/.geodineum"; do
-        [[ -d "$_gdir" ]] || continue
+        [[ -d "$_gdir" && ! -L "$_gdir" ]] || continue
         [[ "$_gdir" == "${site_dir}/.geodineum" && "$wp_root" == "$site_dir" ]] && continue
-        _gd_own_tree "$_gdir" "${GEODEPLOY_DEPLOY_USER}" www-data
-        _gd_mode_tree "$_gdir" 750 -type d
-        _gd_mode_tree "$_gdir" 640 -type f
+        _gd_own_tree "$_gdir" "${GEODEPLOY_DEPLOY_USER}" www-data --anchor "$site_dir"
+        _gd_mode_tree "$_gdir" 750 --anchor "$site_dir" --type d
+        _gd_mode_tree "$_gdir" 640 --anchor "$site_dir" --type f
     done
 
     # Best-effort: the installer calls this unguarded under set -e.
@@ -1257,7 +1331,7 @@ geodeploy_harden_all_wp() {
 # =============================================================================
 # www-data reads only through single-purpose groups, never the broad geodineum ones.
 # STORE runs outside the geodineum group and keeps its own keys (seal, mail backup login) here:
-# the layout its installers make (Geodineum-STORE install-service.sh, seal-key.sh, mail-node/squad.sh).
+# the layout its installers make (Geodineum-STORE install-service.sh, seal-key.sh, mail-node setup).
 geodeploy_fix_store_config() {
     local dir="$1" svc=geodineum_store f
     [[ -d "$dir" ]] || return 0
@@ -1269,27 +1343,27 @@ geodeploy_fix_store_config() {
         _gd_note_fix "${svc}(group geodineum-bootstrap)"
     fi
     _gd_own "$dir" root "$svc"; _gd_mode "$dir" 0750
-    _gd_own_tree "$dir" root "$svc" -mindepth 1 -maxdepth 1 -type f
-    _gd_mode_tree "$dir" 0640 -mindepth 1 -maxdepth 1 -type f
-    if [[ -d "$dir/detectors.d" ]]; then
-        _gd_own_tree "$dir/detectors.d" root "$svc"
-        _gd_mode "$dir/detectors.d" 0750
-        _gd_mode_tree "$dir/detectors.d" 0640 -type f
+    _gd_own_tree "$dir" root "$svc" --mindepth 1 --maxdepth 1 --type f
+    _gd_mode_tree "$dir" 0640 --mindepth 1 --maxdepth 1 --type f
+    if [[ -d "$dir/detectors.d" && ! -L "$dir/detectors.d" ]]; then
+        _gd_own_tree "$dir/detectors.d" root "$svc" --anchor "$dir"
+        _gd_mode "$dir/detectors.d" 0750 --anchor "$dir"
+        _gd_mode_tree "$dir/detectors.d" 0640 --anchor "$dir" --type f
     fi
-    if [[ -d "$dir/seal" ]]; then
-        _gd_own_tree "$dir/seal" "$svc" "$svc"
-        _gd_mode "$dir/seal" 0700
-        _gd_mode_tree "$dir/seal" 0600 -type f -name '*.key'
-        _gd_mode_tree "$dir/seal" 0640 -type f -not -name '*.key'
+    if [[ -d "$dir/seal" && ! -L "$dir/seal" ]]; then
+        _gd_own_tree "$dir/seal" "$svc" "$svc" --anchor "$dir"
+        _gd_mode "$dir/seal" 0700 --anchor "$dir"
+        _gd_mode_tree "$dir/seal" 0600 --anchor "$dir" --type f --include-name '*.key'
+        _gd_mode_tree "$dir/seal" 0640 --anchor "$dir" --type f --exclude-name '*.key'
     fi
-    if [[ -d "$dir/mailbak" ]]; then
-        _gd_own "$dir/mailbak" "$svc" "$svc"; _gd_mode "$dir/mailbak" 0700
+    if [[ -d "$dir/mailbak" && ! -L "$dir/mailbak" ]]; then
+        _gd_own "$dir/mailbak" "$svc" "$svc" --anchor "$dir"; _gd_mode "$dir/mailbak" 0700 --anchor "$dir"
         for f in "$dir/mailbak"/*; do
-            [[ -f "$f" ]] || continue
+            [[ -f "$f" && ! -L "$f" ]] || continue
             case "${f##*/}" in
-                id_ed25519) _gd_own "$f" "$svc" "$svc"; _gd_mode "$f" 0600 ;;
-                id_ed25519.pub) _gd_own "$f" "$svc" "$svc"; _gd_mode "$f" 0640 ;;
-                *) _gd_own "$f" root "$svc"; _gd_mode "$f" 0640 ;;
+                id_ed25519) _gd_own "$f" "$svc" "$svc" --anchor "$dir"; _gd_mode "$f" 0600 --anchor "$dir" ;;
+                id_ed25519.pub) _gd_own "$f" "$svc" "$svc" --anchor "$dir"; _gd_mode "$f" 0640 --anchor "$dir" ;;
+                *) _gd_own "$f" root "$svc" --anchor "$dir"; _gd_mode "$f" 0640 --anchor "$dir" ;;
             esac
         done
     fi
@@ -1317,21 +1391,17 @@ geodeploy_fix_config_perms() {
         if [[ -n "$_extra" ]]; then
             geodeploy_log "bootstrap.env: content drift detected, rewriting to strict 3-key shape"
             local _host _port _creds _ts
-            _host=$(grep -E '^VALKEY_HOST=' "${config_root}/bootstrap.env" | tail -1 | cut -d= -f2 | tr -d '"' | tr -d "'")
-            _port=$(grep -E '^VALKEY_PORT=' "${config_root}/bootstrap.env" | tail -1 | cut -d= -f2 | tr -d '"' | tr -d "'")
-            _creds=$(grep -E '^VALKEY_CREDS_PATH=' "${config_root}/bootstrap.env" | tail -1 | cut -d= -f2 | tr -d '"' | tr -d "'")
-            _host="${_host:-127.0.0.1}"
-            _port="${_port:-47445}"
-            _creds="${_creds:-/etc/geodineum/credentials}"
+            _host=$(grep -E '^VALKEY_HOST=' "${config_root}/bootstrap.env" | tail -1 | cut -d= -f2 | tr -d "\"'\r\n")
+            _port=$(grep -E '^VALKEY_PORT=' "${config_root}/bootstrap.env" | tail -1 | cut -d= -f2 | tr -d "\"'\r\n")
+            _creds=$(grep -E '^VALKEY_CREDS_PATH=' "${config_root}/bootstrap.env" | tail -1 | cut -d= -f2 | tr -d "\"'\r\n")
+            [[ "$_host" =~ ^[A-Za-z0-9._:-]+$ ]] || _host="127.0.0.1"
+            [[ "$_port" =~ ^[0-9]+$ ]] || _port="47445"
+            [[ "$_creds" =~ ^/[A-Za-z0-9._/-]+$ ]] || _creds="/etc/geodineum/credentials"
             _ts=$(date +%Y%m%d-%H%M%S)
-            _gd_priv /usr/bin/cp "${config_root}/bootstrap.env" "${config_root}/bootstrap.env.archived-${_ts}" 2>/dev/null
-            _gd_priv /usr/bin/bash -c "cat > ${config_root}/bootstrap.env <<EOF
-VALKEY_HOST=${_host}
-VALKEY_PORT=${_port}
-VALKEY_CREDS_PATH=${_creds}
-EOF"
-            _gd_priv /usr/bin/chown root:geodineum-bootstrap "${config_root}/bootstrap.env" 2>/dev/null
-            _gd_priv /usr/bin/chmod 0640 "${config_root}/bootstrap.env" 2>/dev/null
+            _gd_priv /usr/bin/cp --no-dereference "${config_root}/bootstrap.env" "${config_root}/bootstrap.env.archived-${_ts}" 2>/dev/null || true
+            printf 'VALKEY_HOST=%s\nVALKEY_PORT=%s\nVALKEY_CREDS_PATH=%s\n' "$_host" "$_port" "$_creds" \
+                | _gd_safe_fs write-immutable "${config_root}/bootstrap.env" root:geodineum-bootstrap 0640 \
+                    --anchor "$config_root" --content-stdin --print-fixed >/dev/null 2>&1 || true
         fi
     fi
 
@@ -1341,20 +1411,20 @@ EOF"
         _gd_mode "${config_root}/components" 0750
         # STORE's folder is set by geodeploy_fix_store_config; the default passes leave it out.
         local _store="${config_root}/components/geodineum-store"
-        _gd_own_tree "${config_root}/components" gnode geodineum-bootstrap -mindepth 1 -type d \
-            -not -path "$_store" -not -path "$_store/*"
-        _gd_mode_tree "${config_root}/components" 0750 -mindepth 1 -type d \
-            -not -path "$_store" -not -path "$_store/*"
+        _gd_own_tree "${config_root}/components" gnode geodineum-bootstrap --anchor "$config_root" \
+            --mindepth 1 --type d --prune-rel 'geodineum-store'
+        _gd_mode_tree "${config_root}/components" 0750 --anchor "$config_root" \
+            --mindepth 1 --type d --prune-rel 'geodineum-store'
 
         # Default gnode:geodineum 0640; the exceptions set below are excluded so the two never fight.
-        _gd_own_tree "${config_root}/components" gnode geodineum -type f \
-            -not -name 'receipt_signing.key' \
-            -not -path "${config_root}/components/gCore/gcore.env" \
-            -not -path "${config_root}/components/gTemplate/gtemplate.env" \
-            -not -path "${config_root}/components/geodineum-comms/geodineum-comms.env" \
-            -not -path "$_store/*"
-        _gd_mode_tree "${config_root}/components" 0640 -type f \
-            -not -name 'receipt_signing.key' -not -path "$_store/*"
+        _gd_own_tree "${config_root}/components" gnode geodineum --anchor "$config_root" --type f \
+            --exclude-name 'receipt_signing.key' \
+            --exclude-rel 'gCore/gcore.env' \
+            --exclude-rel 'gTemplate/gtemplate.env' \
+            --exclude-rel 'geodineum-comms/geodineum-comms.env' \
+            --prune-rel 'geodineum-store'
+        _gd_mode_tree "${config_root}/components" 0640 --anchor "$config_root" --type f \
+            --exclude-name 'receipt_signing.key' --prune-rel 'geodineum-store'
 
         local _receipt_key="${config_root}/components/gnode-daemon/receipt_signing.key"
         if [[ -f "$_receipt_key" ]]; then
@@ -1406,21 +1476,21 @@ EOF"
     fi
 
     # ── sites/: the daemon writes, PHP reads ──
-    if [[ -d "${config_root}/sites" ]]; then
-        _gd_own "${config_root}/sites" gnode www-data
-        _gd_mode "${config_root}/sites" 0750
-        _gd_own_tree "${config_root}/sites" gnode www-data -mindepth 1
-        _gd_mode_tree "${config_root}/sites" 0750 -mindepth 1 -type d
-        _gd_mode_tree "${config_root}/sites" 0640 -type f
+    if [[ -d "${config_root}/sites" && ! -L "${config_root}/sites" ]]; then
+        _gd_own "${config_root}/sites" gnode www-data --anchor "$config_root"
+        _gd_mode "${config_root}/sites" 0750 --anchor "$config_root"
+        _gd_own_tree "${config_root}/sites" gnode www-data --anchor "$config_root" --mindepth 1
+        _gd_mode_tree "${config_root}/sites" 0750 --anchor "$config_root" --mindepth 1 --type d
+        _gd_mode_tree "${config_root}/sites" 0640 --anchor "$config_root" --type f
     fi
 
     # ── services/ ──
-    if [[ -d "${config_root}/services" ]]; then
-        _gd_own "${config_root}/services" gnode gnode
-        _gd_mode "${config_root}/services" 0750
-        _gd_own_tree "${config_root}/services" gnode gnode -mindepth 1
-        _gd_mode_tree "${config_root}/services" 0750 -mindepth 1 -type d
-        _gd_mode_tree "${config_root}/services" 0640 -type f
+    if [[ -d "${config_root}/services" && ! -L "${config_root}/services" ]]; then
+        _gd_own "${config_root}/services" gnode gnode --anchor "$config_root"
+        _gd_mode "${config_root}/services" 0750 --anchor "$config_root"
+        _gd_own_tree "${config_root}/services" gnode gnode --anchor "$config_root" --mindepth 1
+        _gd_mode_tree "${config_root}/services" 0750 --anchor "$config_root" --mindepth 1 --type d
+        _gd_mode_tree "${config_root}/services" 0640 --anchor "$config_root" --type f
     fi
 }
 
@@ -1445,23 +1515,17 @@ geodeploy_fix_bak_perms() {
     # an installer pass, so every cycle ran git as an account that cannot enter the folder ("cannot
     # change to .../Geodineum-BAK/: Permission denied") and .last-success was withheld for days.
     # backups/ and logs/ are data, the gnode timer's (geodeploy_fix_bak_dirs).
-    _gd_own_tree "$bak" root gnode \( -path "$bak/backups" -o -path "$bak/logs" \) -prune -o
+    _gd_own_tree "$bak" root gnode --lchown-symlinks --prune-rel backups --prune-rel logs
     _gd_mode "$bak" 2750
     # No group or other write on code root runs (the gnode group has login members).
-    local -a gw=(); local _p
-    while IFS= read -r -d '' _p; do gw+=("$_p"); done < <(find "$bak" \( -path "$bak/backups" -o -path "$bak/logs" \) \
-        -prune -o ! -type l \( -perm -g+w -o -perm -o+w \) -print0 2>/dev/null)
-    if (( ${#gw[@]} )); then
-        printf '%s\0' "${gw[@]}" | xargs -0r "${_GD_PRIV_ARGV[@]}" /usr/bin/chmod g-w,o-w 2>/dev/null || true
-        _gd_note_fix "${bak}(group write removed from ${#gw[@]})"
+    _gd_strip_group_write "$bak" --prune-rel backups --prune-rel logs
+    if [[ -d "$bak/scripts" && ! -L "$bak/scripts" ]]; then
+        _gd_mode_tree "$bak/scripts" 2750 --anchor "$bak" --type d --prune-name .git
+        _gd_mode_tree "$bak/scripts" 0750 --anchor "$bak" --type f --include-name '*.sh' --prune-name .git
     fi
-    if [[ -d "$bak/scripts" ]]; then
-        _gd_mode_tree "$bak/scripts" 2750 -type d -not -path '*/.git/*'
-        _gd_mode_tree "$bak/scripts" 0750 -type f -name '*.sh' -not -path '*/.git/*'
-    fi
-    if [[ -d "$bak/backups" ]]; then
-        _gd_own_tree "$bak/backups" gnode gnode
-        _gd_mode "$bak/backups" 2750
+    if [[ -d "$bak/backups" && ! -L "$bak/backups" ]]; then
+        _gd_own_tree "$bak/backups" gnode gnode --anchor "$bak"
+        _gd_mode "$bak/backups" 2750 --anchor "$bak"
     fi
 }
 
@@ -1469,31 +1533,31 @@ geodeploy_fix_bak_perms() {
 geodeploy_fix_log_perms() {
     local log_root="${1:-${GEODINEUM_LOG_ROOT}}"
 
-    [[ ! -d "$log_root" ]] && return 0
+    [[ ! -d "$log_root" || -L "$log_root" ]] && return 0
 
     _gd_own "$log_root" root geodineum
     _gd_mode "$log_root" 2750
 
     for dir in gnode valkey; do
-        _gd_own_tree "${log_root}/${dir}" gnode geodineum
+        _gd_own_tree "${log_root}/${dir}" gnode geodineum --anchor "$log_root"
     done
 
-    _gd_own_tree "${log_root}/comms" geodineum-comms geodineum
+    _gd_own_tree "${log_root}/comms" geodineum-comms geodineum --anchor "$log_root"
 
     for dir in gcore apache wordpress themes; do
-        _gd_own_tree "${log_root}/${dir}" www-data geodineum
+        _gd_own_tree "${log_root}/${dir}" www-data geodineum --anchor "$log_root"
     done
 
     # Only root writes the deploy log: a folder another account owns lets it point root's writes elsewhere.
-    _gd_own_tree "${log_root}/deploy" root geodineum
+    _gd_own_tree "${log_root}/deploy" root geodineum --anchor "$log_root"
 
     if declare -F geodeploy_fix_log_extras >/dev/null; then
         geodeploy_fix_log_extras "$log_root"
     fi
 
     # setgid carries the group to new log files.
-    _gd_mode_tree "$log_root" 2750 -type d
-    _gd_mode_tree "$log_root" 640 -type f
+    _gd_mode_tree "$log_root" 2750 --type d
+    _gd_mode_tree "$log_root" 640 --type f
 }
 
 # =============================================================================
@@ -1608,14 +1672,16 @@ for e in d.get('pro', []):
                 if geodeploy_as_owner git clone --branch "$branch" "$remote" "$pro_dir" 2>> "$GEODEPLOY_LOG"; then
                     geodeploy_log "${label}: CLONE success"
                     if [[ "$comp_type" == "gNode" ]]; then
-                        chgrp -R gnode "$pro_dir"; : > "$pending"
+                        _gd_safe_fs own-tree "$pro_dir" ":gnode" --lchown-symlinks 2>/dev/null || true
+                        : > "$pending"
                     else
-                        chgrp -R "$(_gd_pro_group)" "$pro_dir"
+                        _gd_safe_fs own-tree "$pro_dir" ":$(_gd_pro_group)" --lchown-symlinks 2>/dev/null || true
                     fi
-                    chmod -R o-rwx,g-w "$pro_dir"
+                    _gd_safe_fs mode-tree "$pro_dir" "o-rwx,g-w" 2>/dev/null || true
                     if [[ "$comp_type" == "gCore" ]] && geodeploy_parse_descriptor "${pro_dir}/geodeploy.yaml" && [[ -n "$_GD_BUILD_TYPE$_GD_BUILD_CMD" ]]; then
                         geodeploy_action_build "$pro_dir" "$label" || failed=1
-                        chgrp -R "$(_gd_pro_group)" "$pro_dir"; chmod -R o-rwx,g-w "$pro_dir"
+                        _gd_safe_fs own-tree "$pro_dir" ":$(_gd_pro_group)" --lchown-symlinks 2>/dev/null || true
+                        _gd_safe_fs mode-tree "$pro_dir" "o-rwx,g-w" 2>/dev/null || true
                     fi
                 else
                     geodeploy_log "${label}: ERROR clone-failed"
@@ -1666,7 +1732,8 @@ for e in d.get('pro', []):
             if grep -qE '\.php$' <<< "$changed"; then php_changed=1; fi
             if geodeploy_parse_descriptor "${pro_dir}/geodeploy.yaml"; then
                 geodeploy_match_and_run "$pro_dir" "$label" "$changed"
-                chgrp -R "$(_gd_pro_group)" "$pro_dir"; chmod -R o-rwx,g-w "$pro_dir"
+                _gd_safe_fs own-tree "$pro_dir" ":$(_gd_pro_group)" --lchown-symlinks 2>/dev/null || true
+                _gd_safe_fs mode-tree "$pro_dir" "o-rwx,g-w" 2>/dev/null || true
             fi
         else
             if grep -qE '^(functions/.*\.lua|extension\.yaml)$' <<< "$changed"; then lua_changed=1; fi

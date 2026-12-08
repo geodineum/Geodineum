@@ -111,14 +111,30 @@ EOF
     chmod 0640 "$REC"
 }
 
+_sp_safe_fs() {
+    local cand
+    for cand in "$HERE/../../lib/safe-fs.py" "/usr/local/lib/geodineum/safe-fs.py"; do
+        if [[ -f "$cand" && ! -L "$cand" ]]; then
+            if [[ $EUID -eq 0 && "$(/usr/bin/stat -c %U "$cand" 2>/dev/null)" != root ]]; then
+                echo "STOP: refusing non-root safe-fs helper: $cand" >&2
+                continue
+            fi
+            (cd / && /usr/bin/python3 -I "$cand" "$@")
+            return $?
+        fi
+    done
+    echo "STOP: safe-fs.py helper not found — refusing insecure path-based traversal" >&2
+    return 1
+}
+
 traverse_acl() {   # <dir> -> u:$U:--x unless the user already passes
-    [[ -d "$1" ]] || return 0
+    [[ -d "$1" && ! -L "$1" ]] || return 0
     runuser -u "$U" -- test -x "$1" 2>/dev/null || setfacl -m "u:$U:--x" "$1"
 }
 
-tree_acl() {   # <docroot>
-    find "$1" -not -type l -not -name .htaccess -exec setfacl -m "u:$U:rX" {} + 2>/dev/null || true
-    find "$1" -type d -exec setfacl -d -m "u:$U:rX,o::---" {} + 2>/dev/null || true
+tree_acl() {   # <docroot> (FD-relative via safe-fs.py; zero TOCTOU)
+    _sp_safe_fs setfacl-tree "$1" --acl-op m --spec "u:$U:rX" --exclude-name '.htaccess' 2>/dev/null || true
+    _sp_safe_fs setfacl-tree "$1" --acl-op m --default --spec "u:$U:rX,o::---" --type d 2>/dev/null || true
 }
 
 # Shared /opt trees the site loads, and whether its user can open them.
@@ -211,9 +227,9 @@ do_apply() {
             traverse_acl "$(dirname "$d")"
             tree_acl "$d"
             while IFS= read -r f; do
-                find "$f" -not -type l -not -name .htaccess -exec chown "$U:www-data" {} +
-                find "$f" -type d -exec chmod 2750 {} +
-                find "$f" -type f -not -name .htaccess -exec chmod 0640 {} +
+                _sp_safe_fs own-tree "$f" "$U:www-data" --anchor "$d" --exclude-name '.htaccess'
+                _sp_safe_fs mode-tree "$f" 2750 --anchor "$d" --type d
+                _sp_safe_fs mode-tree "$f" 0640 --anchor "$d" --type f --exclude-name '.htaccess'
             done < <(site_pool_writable_dirs "$d")
         else
             echo "  + ACL u:$U:rX (and default) on $d; traverse on $(dirname "$d")"
@@ -226,9 +242,11 @@ do_apply() {
     run chmod 0640 "$CRED"
     echo "  + sidecar ${CRED}.owner = root:$U:640"
     if (( APPLY )); then printf 'root:%s:640\n' "$U" > "$CRED.owner"; chown root:geodineum-creds "$CRED.owner"; chmod 0644 "$CRED.owner"; fi
-    if [[ -d "$SITE_POOL_CREDS/portal-$ID" ]]; then
+    if [[ -d "$SITE_POOL_CREDS/portal-$ID" && ! -L "$SITE_POOL_CREDS/portal-$ID" ]]; then
         echo "  + the portal's client credentials $SITE_POOL_CREDS/portal-$ID -> group $U"
-        run chgrp -R "$U" "$SITE_POOL_CREDS/portal-$ID"
+        if (( APPLY )); then
+            _sp_safe_fs own-tree "$SITE_POOL_CREDS/portal-$ID" ":$U" --anchor "$SITE_POOL_CREDS"
+        fi
     fi
 
     say "7. pool $POOL"
@@ -346,12 +364,16 @@ do_revert() {
     run chown "root:$before_g" "$CRED"
     run chmod "$before_m" "$CRED"
     printf 'root:%s:%s\n' "$before_g" "$before_m" > "$CRED.owner"
-    [[ -d "$SITE_POOL_CREDS/portal-$ID" ]] && run chgrp -R "$before_g" "$SITE_POOL_CREDS/portal-$ID"
+    if [[ -d "$SITE_POOL_CREDS/portal-$ID" && ! -L "$SITE_POOL_CREDS/portal-$ID" ]] && (( APPLY )); then
+        _sp_safe_fs own-tree "$SITE_POOL_CREDS/portal-$ID" ":$before_g" --anchor "$SITE_POOL_CREDS"
+    fi
     say "4. writable dirs back to www-data, ACL entries for $U removed"
     for d in $SP_DOCROOTS; do
-        while IFS= read -r f; do find "$f" -not -type l -not -name .htaccess -exec chown www-data:www-data {} +; done < <(site_pool_writable_dirs "$d")
-        find "$d" -not -type l -not -name .htaccess -exec setfacl -x "u:$U" {} + 2>/dev/null || true
-        find "$d" -type d -exec setfacl -d -x "u:$U" {} + 2>/dev/null || true
+        while IFS= read -r f; do
+            _sp_safe_fs own-tree "$f" "www-data:www-data" --anchor "$d" --exclude-name '.htaccess'
+        done < <(site_pool_writable_dirs "$d")
+        _sp_safe_fs setfacl-tree "$d" --acl-op x --spec "u:$U" --exclude-name '.htaccess' 2>/dev/null || true
+        _sp_safe_fs setfacl-tree "$d" --acl-op x --default --spec "u:$U" --type d 2>/dev/null || true
         setfacl -x "u:$U" "$(dirname "$d")" 2>/dev/null || true
     done
     run rm -f "$REC"

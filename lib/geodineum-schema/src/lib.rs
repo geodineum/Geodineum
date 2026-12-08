@@ -718,22 +718,125 @@ pub fn validate_value_against_schema(
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempSchemasDir(PathBuf);
+
+    impl TempSchemasDir {
+        fn new(files: &[(&str, &str)]) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "geodineum-schema-test-{}-{}",
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp schemas dir");
+            for (name, body) in files {
+                std::fs::write(dir.join(name), body).expect("write fixture yaml");
+            }
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempSchemasDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const OUTBOUND_ALERT_YAML: &str = r#"
+contract:
+  name: outbound_alert
+  component: geodineum_comms
+  version: "1.0.0"
+  stability: stable
+  stream: "{site_id}:gnode:comms:{env}"
+  consumer_group: comms-workers
+  purpose: "Outbound notification dispatch"
+  xadd_example: "XADD {site_id}:gnode:comms:{env} * id test type alert content '{}'"
+  fields:
+    - name: id
+      type: string
+      required: true
+      description: "Unique message identifier"
+      example: "msg-001"
+    - name: type
+      type: enum
+      required: true
+      description: "Notification type"
+      example: "alert"
+      values: "alert|digest|info"
+    - name: content
+      type: json
+      required: true
+      description: "JSON payload"
+      example: '{"subject":"hi"}'
+    - name: priority
+      type: integer
+      required: false
+      description: "Priority 1-5"
+      example: "1"
+    - name: source
+      type: string
+      required: false
+      description: "Originating service"
+      example: "gnode"
+"#;
+
+    const INBOUND_COMMAND_YAML: &str = r#"
+contract:
+  name: inbound_command
+  component: geodineum_comms
+  version: "1.0.0"
+  stability: stable
+  stream: "{site_id}:gnode:comms:inbound"
+  purpose: "Inbound operator command"
+  xadd_example: "XADD {site_id}:gnode:comms:inbound * cmd status"
+  fields:
+    - name: cmd
+      type: string
+      required: true
+      description: "Command name"
+      example: "status"
+"#;
+
+    const WORKFLOW_DISPATCH_YAML: &str = r#"
+contract:
+  name: workflow_dispatch
+  component: geodineum_comms
+  version: "1.0.0"
+  stability: stable
+  stream: "{site_id}:gnode:comms:workflows"
+  purpose: "Workflow trigger event"
+  xadd_example: "XADD {site_id}:gnode:comms:workflows * workflow notify"
+  fields:
+    - name: workflow
+      type: string
+      required: true
+      description: "Workflow identifier"
+      example: "notify"
+"#;
 
     #[test]
     fn load_comms_contracts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
+        let dir = TempSchemasDir::new(&[
+            ("_contract_spec.yaml", "ignored: true\n"),
+            ("outbound_alert.yaml", OUTBOUND_ALERT_YAML),
+            ("inbound_command.yaml", INBOUND_COMMAND_YAML),
+            ("workflow_dispatch.yaml", WORKFLOW_DISPATCH_YAML),
+        ]);
+        let contracts = load_contracts(&dir.0);
 
-        assert_eq!(contracts.len(), 3, "Expected 3 COMMS contracts");
+        assert_eq!(contracts.len(), 3, "Expected 3 COMMS contracts (skipping _meta)");
 
         let names: Vec<&str> = contracts.iter().map(|c| c.name.as_str()).collect();
         assert!(names.contains(&"outbound_alert"));
         assert!(names.contains(&"inbound_command"));
         assert!(names.contains(&"workflow_dispatch"));
 
-        // Check outbound_alert structure
         let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
         assert_eq!(alert.component, "geodineum_comms");
         assert_eq!(alert.version, "1.0.0");
@@ -741,50 +844,27 @@ mod tests {
         assert!(alert.consumer_group.is_some());
         assert!(alert.fields.len() >= 5);
 
-        // Check field types parsed correctly
         let id_field = alert.fields.iter().find(|f| f.name == "id").unwrap();
         assert_eq!(id_field.field_type, "string");
         assert!(id_field.required);
     }
 
     #[test]
-    fn load_gnode_contracts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../gNode/config/schemas");
-        let contracts = load_contracts(&dir);
-
-        assert_eq!(contracts.len(), 3, "Expected 3 gNode contracts");
-
-        let names: Vec<&str> = contracts.iter().map(|c| c.name.as_str()).collect();
-        assert!(names.contains(&"unified_command"));
-        assert!(names.contains(&"health_metrics"));
-        assert!(names.contains(&"broadcast_event"));
-    }
-
-    #[test]
-    fn load_gcore_contracts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../gCore/config/schemas/contracts");
-        let contracts = load_contracts(&dir);
-
-        assert_eq!(contracts.len(), 2, "Expected 2 gCore contracts");
-    }
-
-    #[test]
-    fn load_bak_contracts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-BAK/config/schemas");
-        let contracts = load_contracts(&dir);
-
-        assert_eq!(contracts.len(), 1, "Expected 1 BAK contract");
-        assert_eq!(contracts[0].name, "backup_event");
+    fn load_multiple_contracts_and_skip_underscore_meta() {
+        let dir = TempSchemasDir::new(&[
+            ("_spec.yaml", "not_a_contract: true\n"),
+            ("a.yaml", OUTBOUND_ALERT_YAML),
+            ("b.yml", INBOUND_COMMAND_YAML),
+            ("notes.txt", "ignored"),
+        ]);
+        let contracts = load_contracts(&dir.0);
+        assert_eq!(contracts.len(), 2);
     }
 
     #[test]
     fn validate_valid_message() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
+        let dir = TempSchemasDir::new(&[("outbound_alert.yaml", OUTBOUND_ALERT_YAML)]);
+        let contracts = load_contracts(&dir.0);
         let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
 
         let mut fields = HashMap::new();
@@ -799,9 +879,8 @@ mod tests {
 
     #[test]
     fn validate_missing_required() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
+        let dir = TempSchemasDir::new(&[("outbound_alert.yaml", OUTBOUND_ALERT_YAML)]);
+        let contracts = load_contracts(&dir.0);
         let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
 
         let fields = HashMap::new(); // empty — missing id, type, content
@@ -815,9 +894,8 @@ mod tests {
 
     #[test]
     fn validate_bad_type() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
+        let dir = TempSchemasDir::new(&[("outbound_alert.yaml", OUTBOUND_ALERT_YAML)]);
+        let contracts = load_contracts(&dir.0);
         let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
 
         let mut fields = HashMap::new();
@@ -834,9 +912,8 @@ mod tests {
 
     #[test]
     fn validate_bad_enum() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
+        let dir = TempSchemasDir::new(&[("outbound_alert.yaml", OUTBOUND_ALERT_YAML)]);
+        let contracts = load_contracts(&dir.0);
         let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
 
         let mut fields = HashMap::new();
@@ -851,9 +928,11 @@ mod tests {
 
     #[test]
     fn contracts_serialize_to_json() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
+        let dir = TempSchemasDir::new(&[
+            ("outbound_alert.yaml", OUTBOUND_ALERT_YAML),
+            ("inbound_command.yaml", INBOUND_COMMAND_YAML),
+        ]);
+        let contracts = load_contracts(&dir.0);
 
         for contract in &contracts {
             let json = serde_json::to_string(contract).expect("Should serialize to JSON");

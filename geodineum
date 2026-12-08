@@ -240,11 +240,22 @@ maybe_session_banner() {
     while [[ "$(ps -o comm= -p "$p" 2>/dev/null)" == sudo ]]; do p="$(ps -o ppid= -p "$p" | tr -d '[:space:]')"; done
     sid="$(ps -o sid= -p "$p" 2>/dev/null | tr -d '[:space:]' || true)"
     [[ -n "$sid" ]] || return 0
-    local dir="${XDG_RUNTIME_DIR:-/tmp}/geodineum"
+    local dir
+    if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && -O "${XDG_RUNTIME_DIR}" ]]; then
+        dir="${XDG_RUNTIME_DIR}/geodineum"
+    else
+        dir="/tmp/geodineum-banner-$(id -u)"
+    fi
+    if [[ -L "$dir" ]]; then
+        return 0
+    fi
+    if [[ ! -d "$dir" ]]; then
+        mkdir -m 0700 -p "$dir" 2>/dev/null || return 0
+    fi
+    [[ -O "$dir" && ! -L "$dir" ]] || return 0
     local sentinel="${dir}/banner.${sid}"
-    [[ -e "$sentinel" ]] && return 0
-    mkdir -p "$dir" 2>/dev/null || return 0
-    : > "$sentinel" 2>/dev/null || true
+    [[ -e "$sentinel" || -L "$sentinel" ]] && return 0
+    (set -C; : > "$sentinel") 2>/dev/null || true
     local f; f="$(_iris_banner_file || true)"
     if [[ -n "$f" ]]; then
         cat "$f" >&2 || true
@@ -663,6 +674,24 @@ USAGE
             ;;
         validate)
             cmd_validate "$@"
+            ;;
+        policy)
+            local _pol_sub="${1:-}"
+            case "$_pol_sub" in
+                lint)
+                    shift
+                    exec "${SCRIPT_DIR}/scripts/cli/policy-lint.sh" "$@"
+                    ;;
+                ""|-h|--help)
+                    echo "Usage: geodineum policy lint [options] <manifest.yaml> [...]"
+                    exit 0
+                    ;;
+                *)
+                    echo "Unknown policy subcommand: ${_pol_sub}" >&2
+                    echo "Usage: geodineum policy lint [options] <manifest.yaml> [...]" >&2
+                    exit 2
+                    ;;
+            esac
             ;;
         manifest)
             if [[ $# -eq 0 ]]; then

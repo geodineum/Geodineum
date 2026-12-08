@@ -62,3 +62,7 @@ cli:
       description: "The user a site's PHP runs as (its pool user, else www-data), for scripts: sudo -u \"$(sudo geodineum site user <id>)\" (it reads root-only pool records)"
       requires_sudo: true
       category: Sites
+    - name: policy lint
+      handler: scripts/cli/policy-lint.sh
+      description: "Lint a manifest's ValKey ACL key/stream/channel grants offline against namespace policy"
+      category: Security

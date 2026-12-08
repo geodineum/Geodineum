@@ -58,7 +58,30 @@ fix() {
     fixes=$((fixes + 1))
 }
 
-# Conditional fix — only if current state doesn't match expected
+# Kernel-enforced FD-relative filesystem helper (eliminates path-based TOCTOU symlink races)
+_resolve_safe_fs() {
+    local cand
+    for cand in "${FIX_CLI_ROOT}/lib/safe-fs.py" "/usr/local/lib/geodineum/safe-fs.py"; do
+        if [[ -f "$cand" && ! -L "$cand" ]]; then
+            if [[ $EUID -eq 0 && "$(/usr/bin/stat -c %U "$cand" 2>/dev/null)" != root ]]; then
+                echo -e "${RED}[ERR]${NC}  Refusing non-root safe-fs helper: ${cand}" >&2
+                continue
+            fi
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    echo -e "${RED}[ERR]${NC}  safe-fs.py helper missing — refusing insecure path-based fallback" >&2
+    exit 1
+}
+
+safe_fs() {
+    local helper
+    helper="$(_resolve_safe_fs)"
+    (cd / && /usr/bin/python3 -I "$helper" "$@")
+}
+
+# Conditional fix — strictly FD-relative via safe-fs.py (never follows symlinks)
 fix_ownership() {
     local path="$1"
     local expected_owner="$2"
@@ -66,7 +89,7 @@ fix_ownership() {
     local desc="${4:-$path}"
     local recursive="${5:-false}"
 
-    [[ ! -e "$path" ]] && return 0
+    [[ ! -e "$path" || -L "$path" ]] && return 0
 
     local current_owner current_mode
     current_owner=$(stat -c '%U:%G' "$path" 2>/dev/null)
@@ -76,34 +99,32 @@ fix_ownership() {
     [[ "$current_owner" != "$expected_owner" ]] && needs_fix=true
     [[ "$current_mode" != "$expected_mode" ]] && needs_fix=true
 
-    if [[ "$needs_fix" != "true" ]]; then
+    if [[ "$needs_fix" != "true" && "$recursive" != "true" ]]; then
         return 0
     fi
 
     local owner_part="${expected_owner}"
     if [[ "$recursive" == "true" ]]; then
         fix "${desc}: ${current_owner} ${current_mode} → ${expected_owner} ${expected_mode}" \
-            chown -R "$owner_part" "$path"
+            safe_fs own-tree "$path" "$owner_part"
         fix "${desc}: dirs → ${expected_mode}" \
-            find "$path" -type d -exec chmod "$expected_mode" {} \;
-        local file_mode="${expected_mode%0}0"  # 750 → 740... no
-        # For recursive, set dirs to expected_mode and files to -10 (750→640)
+            safe_fs mode-tree "$path" "$expected_mode" --type d
         local fmode
         case "$expected_mode" in
-            750) fmode=640 ;;
+            750|2750) fmode=640 ;;
             700) fmode=600 ;;
             *) fmode=640 ;;
         esac
         fix "${desc}: files → ${fmode}" \
-            find "$path" -type f -exec chmod "$fmode" {} \;
+            safe_fs mode-tree "$path" "$fmode" --type f
     else
         if [[ "$current_owner" != "$expected_owner" ]]; then
             fix "${desc}: ${current_owner} → ${expected_owner}" \
-                chown "$owner_part" "$path"
+                safe_fs own "$path" "$owner_part"
         fi
         if [[ "$current_mode" != "$expected_mode" ]]; then
             fix "${desc}: ${current_mode} → ${expected_mode}" \
-                chmod "$expected_mode" "$path"
+                safe_fs mode "$path" "$expected_mode"
         fi
     fi
 }
@@ -148,10 +169,13 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 
 log_step "1. Web-read files (root:www-data 640 — Apache must read .htaccess)"
 
-while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
-    fix_ownership "$f" "root:www-data" "640" "$(echo "$f" | sed "s|/opt/geodineum/||")"
-done < <(find "${GEODINEUM_ROOT}" "${GEODINEUM_CONFIG_ROOT}" \( -name ".htaccess" -o -name "nginx-deny.conf" \) 2>/dev/null)
+for _web_root in "${GEODINEUM_ROOT}" "${GEODINEUM_CONFIG_ROOT}"; do
+    [[ -d "$_web_root" && ! -L "$_web_root" ]] || continue
+    fix "${_web_root}: .htaccess / nginx-deny.conf → root:www-data 640" \
+        safe_fs own-tree "$_web_root" "root:www-data" --type f --include-name '.htaccess' --include-name 'nginx-deny.conf'
+    fix "${_web_root}: .htaccess / nginx-deny.conf mode → 640" \
+        safe_fs mode-tree "$_web_root" "640" --type f --include-name '.htaccess' --include-name 'nginx-deny.conf'
+done
 
 # =============================================================================
 # 2. ${GEODINEUM_CONFIG_ROOT}/ — remove world access
@@ -257,14 +281,14 @@ log_step "8. Infrastructure component groups"
 
 for repo in gNode Geodineum-BAK; do
     dir="${GEODINEUM_ROOT}/${repo}"
-    [[ ! -d "$dir" ]] && continue
+    [[ ! -d "$dir" || -L "$dir" ]] && continue
     current=$(stat -c '%G' "$dir" 2>/dev/null)
     if [[ "$current" != "gnode" ]]; then
         fix "${repo}: ${current} → gnode" \
-            chown -R "":gnode "$dir"
-        find "$dir" -type d -exec chmod 750 {} \; 2>/dev/null
-        find "$dir" -type f -exec chmod 640 {} \; 2>/dev/null
-        find "$dir" -name "*.sh" -exec chmod 750 {} \; 2>/dev/null
+            safe_fs own-tree "$dir" ":gnode" --lchown-symlinks
+        fix "${repo}: dirs → 750" safe_fs mode-tree "$dir" 750 --type d --prune-name .git
+        fix "${repo}: files → 640" safe_fs mode-tree "$dir" 640 --type f --prune-name .git --exclude-name '*.sh'
+        fix "${repo}: scripts → 750" safe_fs mode-tree "$dir" 750 --type f --include-name '*.sh' --prune-name .git
     else
         log_skip "${repo} group already gnode"
     fi
@@ -272,20 +296,20 @@ done
 
 # Geodineum-COMMS runs as its own user: group geodineum-comms; .gnode/ and logs/ owned by it.
 comms_dir="${GEODINEUM_ROOT}/Geodineum-COMMS"
-if [[ -d "$comms_dir" ]]; then
+if [[ -d "$comms_dir" && ! -L "$comms_dir" ]]; then
     current=$(stat -c '%G' "$comms_dir" 2>/dev/null)
     if [[ "$current" != "geodineum-comms" ]]; then
         fix "Geodineum-COMMS: ${current} → geodineum-comms" \
-            chown -R "":geodineum-comms "$comms_dir"
-        find "$comms_dir" -type d -exec chmod 750 {} \; 2>/dev/null
-        find "$comms_dir" -type f -exec chmod 640 {} \; 2>/dev/null
-        find "$comms_dir" -name "*.sh" -exec chmod 750 {} \; 2>/dev/null
-        chmod 750 "$comms_dir/target/release/geodineum-comms" 2>/dev/null
+            safe_fs own-tree "$comms_dir" ":geodineum-comms" --lchown-symlinks
+        fix "Geodineum-COMMS: dirs → 750" safe_fs mode-tree "$comms_dir" 750 --type d --prune-name .git
+        fix "Geodineum-COMMS: files → 640" safe_fs mode-tree "$comms_dir" 640 --type f --prune-name .git --exclude-name '*.sh'
+        fix "Geodineum-COMMS: scripts → 750" safe_fs mode-tree "$comms_dir" 750 --type f --include-name '*.sh' --prune-name .git
+        fix "Geodineum-COMMS: binary → 750" safe_fs mode "$comms_dir/target/release/geodineum-comms" 750 --anchor "$comms_dir"
     else
         log_skip "Geodineum-COMMS group already geodineum-comms"
     fi
     for subdir in "$comms_dir/.gnode" "$comms_dir/logs"; do
-        if [[ -d "$subdir" ]]; then
+        if [[ -d "$subdir" && ! -L "$subdir" ]]; then
             fix_ownership "$subdir" "geodineum-comms:geodineum-comms" "750" "COMMS/$(basename "$subdir")/" "true"
         fi
     done
@@ -293,16 +317,19 @@ fi
 
 # Geodineum-BAK: backups/ and logs/ must be gnode-OWNED (service writes as gnode)
 for subdir in "${GEODINEUM_ROOT}/Geodineum-BAK/backups" "${GEODINEUM_ROOT}/Geodineum-BAK/logs"; do
-    if [[ -d "$subdir" ]]; then
+    if [[ -d "$subdir" && ! -L "$subdir" ]]; then
         fix_ownership "$subdir" "gnode:gnode" "750" "BAK/$(basename "$subdir")/" "true"
     fi
 done
 
 # Release binaries of an optional file scanner keep their +x after the 640 sweep.
 gshield_rel="${GEODINEUM_ROOT}/gShield/gshield-geov/target/release"
-if [[ -d "$gshield_rel" ]]; then
+if [[ -d "$gshield_rel" && ! -L "$gshield_rel" ]]; then
     for bin in gshield-file-scan gshield-file-learn gshield-learn gshield-score; do
-        [[ -f "$gshield_rel/$bin" ]] && chmod 0750 "$gshield_rel/$bin" 2>/dev/null
+        if [[ -f "$gshield_rel/$bin" && ! -L "$gshield_rel/$bin" ]]; then
+            fix "gShield/${bin}: mode → 0750" \
+                safe_fs mode "$gshield_rel/$bin" 0750 --anchor "${GEODINEUM_ROOT}/gShield"
+        fi
     done
 fi
 
@@ -329,13 +356,13 @@ for _wd in "${GEODINEUM_ROOT}"/*/; do
 done
 for repo in "${web_repos[@]}"; do
     dir="${GEODINEUM_ROOT}/${repo}"
-    [[ ! -d "$dir" ]] && continue
+    [[ ! -d "$dir" || -L "$dir" ]] && continue
     current=$(stat -c '%G' "$dir" 2>/dev/null)
     if [[ "$current" != "geodineum-code" ]]; then
         fix "${repo}: ${current} → geodineum-code" \
-            chown -R "":geodineum-code "$dir"
-        find "$dir" -type d -exec chmod 2750 {} \; 2>/dev/null
-        find "$dir" -type f -exec chmod 640 {} \; 2>/dev/null
+            safe_fs own-tree "$dir" ":geodineum-code" --lchown-symlinks
+        fix "${repo}: dirs → 2750" safe_fs mode-tree "$dir" 2750 --type d --prune-name .git
+        fix "${repo}: files → 640" safe_fs mode-tree "$dir" 640 --type f --prune-name .git
     else
         log_skip "${repo} group already geodineum-code"
     fi
@@ -348,12 +375,12 @@ done
 log_step "10. .git directory ownership"
 
 for gitdir in ${GEODINEUM_ROOT}/*/.git; do
-    [[ -d "$gitdir" ]] || continue
+    [[ -d "$gitdir" && ! -L "$gitdir" ]] || continue
     repo=$(basename "$(dirname "$gitdir")")
     current_owner=$(stat -c '%U' "$gitdir" 2>/dev/null)
     if [[ "$current_owner" != "$DEPLOY_USER" && "$current_owner" != root ]]; then
         fix "${repo}/.git: ${current_owner} → ${DEPLOY_USER}" \
-            chown -R "$DEPLOY_USER" "$gitdir"
+            safe_fs own-tree "$gitdir" "${DEPLOY_USER}:" --anchor "${GEODINEUM_ROOT}/${repo}" --lchown-symlinks
     fi
 done
 

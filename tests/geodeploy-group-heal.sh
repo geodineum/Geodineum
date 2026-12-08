@@ -95,16 +95,29 @@ getent() { [[ "$1" == group ]] && return 0; command getent "$@"; }
 unset -f site_pool_users site_pool_flag_users
 
 # the daemon binary: a root build writes root:root; it must carry the gNode checkout's group (run as gnode)
-OTHER=$(command id -Gn | tr " " "\n" | grep -vx "$(command id -gn)" | head -1)
-if [[ -n "$OTHER" ]]; then
-    mkdir -p "$GEODINEUM_ROOT/gNode/daemon/target/release"; chgrp "$OTHER" "$GEODINEUM_ROOT/gNode"
-    printf '\x7fELF' > "$GEODINEUM_ROOT/gNode/daemon/target/release/gnode-daemon"; chmod 0750 "$GEODINEUM_ROOT/gNode/daemon/target/release/gnode-daemon"
-    : > "$PRIV"; geodeploy_fix_daemon_binary
-    is "a daemon binary in another group is given the checkout's group" "$(calls "chown -h $(command id -un):$OTHER $GEODINEUM_ROOT/gNode/daemon/target/release/gnode-daemon")" 1
-    is "and its folder keeps the setgid bit for the next build" "$(calls "chmod 2750 $GEODINEUM_ROOT/gNode/daemon/target/release$")" 1
-    : > "$PRIV"; geodeploy_fix_binaries "$GEODINEUM_ROOT/gNode" gNode
-    is "a fresh build's binary gets the checkout's group too" "$(calls "chown -h $(command id -un):$OTHER $GEODINEUM_ROOT/gNode/daemon/target/release/gnode-daemon")" 1
-fi
+_gd_priv() {
+    if [[ "$1" == /usr/bin/python3 && "${3:-}" == *safe-fs.py ]]; then
+        "$@" --dry-run --allow-unknown-ids | tee -a "$PRIV"
+    else
+        echo "$*" >> "$PRIV"
+    fi
+}
+mkdir -p "$GEODINEUM_ROOT/gNode/daemon/target/release"
+printf '\x7fELF' > "$GEODINEUM_ROOT/gNode/daemon/target/release/gnode-daemon"; chmod 0750 "$GEODINEUM_ROOT/gNode/daemon/target/release/gnode-daemon"
+# Simulate gNode checkout group differing from binary's group (works even in unprivileged userns)
+stat() {
+    if [[ "$1" == "-c" && "$2" == "%G" && "$3" == "$GEODINEUM_ROOT/gNode" ]]; then
+        echo "gnode_test_grp"
+    else
+        command stat "$@"
+    fi
+}
+: > "$PRIV"; geodeploy_fix_daemon_binary
+is "a daemon binary in another group is given the checkout's group" "$(calls "^DRY own:$(command id -un):gnode_test_grp	$GEODINEUM_ROOT/gNode/daemon/target/release/gnode-daemon$")" 1
+is "and its folder keeps the setgid bit for the next build" "$(calls "^DRY mode:2750	$GEODINEUM_ROOT/gNode/daemon/target/release$")" 1
+: > "$PRIV"; geodeploy_fix_binaries "$GEODINEUM_ROOT/gNode" gNode
+is "a fresh build's binary gets the checkout's group too" "$(calls "^DRY own::gnode_test_grp	$GEODINEUM_ROOT/gNode/daemon/target/release/gnode-daemon$")" 1
+unset -f stat
 
 is "no privileged call names /usr/bin/usermod or /usr/bin/groupadd anywhere in the sweep" \
    "$(grep -c -E '/usr/bin/(usermod|groupadd)' "$HERE/lib/geodeploy.sh")" 0

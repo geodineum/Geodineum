@@ -115,11 +115,11 @@ W.connect = lambda b, c: V()
 a = types.SimpleNamespace(bootstrap="b", valkey_cred="c", status="/nonexistent/x.status", alert_site="geodineum", env="production")
 '"$1"'
 print(json.dumps(calls, default=str))' "$HERE/scripts"; }
-o=$(fake 'W.share(a, "squad", "account", {"logins": {}})')
-has "the digest is shared in ValKey for the report on another node" '["SET", "{geodineum}:watch:squad:account"' "$o"
+o=$(fake 'W.share(a, "peer-node", "account", {"logins": {}})')
+has "the digest is shared in ValKey for the report on another node" '["SET", "{geodineum}:watch:peer-node:account"' "$o"
 has "for a week" '"EX", 604800' "$o"
 has "the report's mark in ValKey says the report runs" "True" "$(fake 'print(W.report_runs(a))' | head -1)"
-o=$(fake 'W.announce(V(), a, "Account watch", "account-watch", "squad", "x.py", {"findings": {"f1": {"status": "new", "text": "t", "name": "n", "guess": "g"}}}, 1, (), ("telegram",))')
+o=$(fake 'W.announce(V(), a, "Account watch", "account-watch", "peer-node", "x.py", {"findings": {"f1": {"status": "new", "text": "t", "name": "n", "guess": "g"}}}, 1, (), ("telegram",))')
 has "while the report runs a finding goes to Telegram only, with its buttons" '\"channels\": [\"telegram\"], \"reply_markup\"' "$o"
 
 echo "-- one finding at a time"
