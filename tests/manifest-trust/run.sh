@@ -116,5 +116,36 @@ rc=$?
 is "geodineum CLI refuses symlinked handler" "$(( rc != 0 ))" 1
 grep -q 'TRUST DENY' <<< "$out" && ok "symlink refusal reports TRUST DENY" || bad "missing TRUST DENY: $out"
 
+echo "== 4. Two-Tier root execution policy matrix (Tier-A root vs Tier-B CLI)"
+_manifest_eval_root_policy root geodeploy root root 750 750 >/dev/null
+is "root tier allows root/root 0750" "$?" 0
+
+_manifest_eval_root_policy root geodeploy geodeploy geodeploy 750 750 >/dev/null
+is "root tier refuses Tier-B geodeploy script" "$(( $? != 0 ))" 1
+
+_manifest_eval_root_policy cli geodeploy root root 750 750 >/dev/null
+is "cli tier allows Tier-A root/root 0750" "$?" 0
+
+_manifest_eval_root_policy cli geodeploy geodeploy geodeploy 2750 750 >/dev/null
+is "cli tier allows clean Tier-B geodeploy/geodeploy 0750" "$?" 0
+
+_manifest_eval_root_policy cli geodeploy geodeploy geodeploy 2750 775 >/dev/null
+is "cli tier refuses group-writable Tier-B script (0775)" "$(( $? != 0 ))" 1
+
+_manifest_eval_root_policy cli geodeploy geodeploy geodeploy 2770 750 >/dev/null
+is "cli tier refuses script in group-writable Tier-B dir (2770)" "$(( $? != 0 ))" 1
+
+_manifest_eval_root_policy cli geodeploy root geodeploy 750 750 >/dev/null
+is "cli tier refuses geodeploy script inside root-owned checkout" "$(( $? != 0 ))" 1
+
+_manifest_eval_root_policy cli geodeploy www-data www-data 750 750 >/dev/null
+is "cli tier refuses www-data script" "$(( $? != 0 ))" 1
+
+_manifest_eval_root_policy cli geodeploy web_site web_site 750 750 >/dev/null
+is "cli tier refuses web_* site-pool script" "$(( $? != 0 ))" 1
+
+_manifest_eval_root_policy cli www-data www-data www-data 750 750 >/dev/null
+is "cli tier refuses www-data even if spoofed as deploy_user" "$(( $? != 0 ))" 1
+
 echo "== $pass ok, $fail failed"
 exit $(( fail > 0 ))

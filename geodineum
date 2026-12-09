@@ -148,7 +148,7 @@ _exec_handler() {
     fi
 
     if declare -F manifest_check_exec_trust >/dev/null 2>&1; then
-        if ! handler_path="$(manifest_check_exec_trust "$comp_root" "$rel_handler" "cli:${cmd_key}")"; then
+        if ! handler_path="$(manifest_check_exec_trust "$comp_root" "$rel_handler" "cli:${cmd_key}" "cli")"; then
             exit 1
         fi
     else
@@ -188,7 +188,7 @@ _exec_handler() {
     # Run the handler; exec the declared fallback (also trust-gated) if it fails.
     local fallback_path
     if declare -F manifest_check_exec_trust >/dev/null 2>&1; then
-        fallback_path="$(manifest_check_exec_trust "$comp_root" "$fallback_rel" "cli:${cmd_key}:fallback" 2>/dev/null || true)"
+        fallback_path="$(manifest_check_exec_trust "$comp_root" "$fallback_rel" "cli:${cmd_key}:fallback" "cli" 2>/dev/null || true)"
     else
         fallback_path="${comp_root}/${fallback_rel}"
     fi

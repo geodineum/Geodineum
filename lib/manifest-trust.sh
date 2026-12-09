@@ -11,11 +11,16 @@
 #      install/uninstall step, health_check, config.defaults) MUST resolve
 #      strictly inside its component root with zero `..` escapes and zero
 #      symlinks anywhere along the relative path.
-#   2. Root execution gate: when EUID == 0 (e.g. `sudo geodineum <verb>` or
-#      `sudo geodineum service install`), a script is refused unless BOTH the
-#      component root and the script are owned by root and neither is group-
-#      or world-writable (mode & 0022 == 0). Explicit opt-out for local dev
-#      testing only: GEODINEUM_ALLOW_UNTRUSTED_EXEC=1.
+#   2. Two-tier root execution gate: when EUID == 0:
+#      - Strict tier ("root", default — install/uninstall/health): BOTH the
+#        component root and script MUST be owned by root with mode & 0022 == 0.
+#      - Interactive CLI tier ("cli" — `sudo geodineum <verb>`): allows Tier-A
+#        (root-owned) OR Tier-B (configured DEPLOY_USER, e.g. geodeploy) ONLY
+#        when BOTH component root and script have zero group/world write
+#        (mode & 0022 == 0) and zero symlinks. Root-owned checkouts never permit
+#        non-root scripts; web accounts (www-data, web_*) and arbitrary users
+#        are always denied. Explicit override for local dev only:
+#        GEODINEUM_ALLOW_UNTRUSTED_EXEC=1.
 #   3. Optional Ed25519 manifest signing: when GEODINEUM_REQUIRE_SIGNED_MANIFEST
 #      is true/1/yes OR `/etc/geodineum/manifest-allowed-signers` exists and is
 #      non-empty (root-owned when EUID == 0), `<manifest>.sig` MUST verify via
@@ -79,36 +84,76 @@ print(cur)
 ' "$abs_base" "$rel_path")
 }
 
+# Resolve the configured Tier-B deploy user (never www-data or web_*).
+_manifest_deploy_user() {
+    local u="${DEPLOY_USER:-}"
+    if [[ -z "$u" && -r /etc/geodineum/deploy.env ]]; then
+        u="$(awk -F= '/^[[:space:]]*DEPLOY_USER=/{gsub(/["'\''[:space:]]/,"",$2); print $2; exit}' /etc/geodineum/deploy.env 2>/dev/null || true)"
+    fi
+    [[ -n "$u" ]] || u="geodeploy"
+    if [[ "$u" =~ ^[a-z_][a-z0-9_-]*$ && "$u" != "root" && "$u" != "www-data" && "$u" != web_* ]]; then
+        printf '%s' "$u"
+    fi
+}
+
+# Pure root-execution policy decision (used by manifest_check_exec_trust and unit tests).
+# Usage: _manifest_eval_root_policy <trust_tier> <deploy_user> <base_owner> <script_owner> <base_perm> <script_perm>
+# Returns 0 if permitted, 1 with reason on stdout if denied.
+_manifest_eval_root_policy() {
+    local trust_tier="$1" deploy_user="$2" base_owner="$3" script_owner="$4" base_perm="$5" script_perm="$6"
+
+    if [[ -n "$script_perm" ]] && (( (8#${script_perm} & 8#0022) != 0 )); then
+        printf 'group/world-writable script (mode %s)' "$script_perm"
+        return 1
+    fi
+    if [[ -n "$base_perm" ]] && (( (8#${base_perm} & 8#0022) != 0 )); then
+        printf 'group/world-writable component dir (mode %s)' "$base_perm"
+        return 1
+    fi
+
+    if [[ "$base_owner" == "root" && "$script_owner" == "root" ]]; then
+        return 0
+    fi
+
+    if [[ "$trust_tier" == "cli" && -n "$deploy_user" && "$deploy_user" != "www-data" && "$deploy_user" != web_* ]]; then
+        if [[ "$base_owner" == "$deploy_user" && ( "$script_owner" == "$deploy_user" || "$script_owner" == "root" ) ]]; then
+            return 0
+        fi
+    fi
+
+    printf 'untrusted owner (script=%s, dir=%s, tier=%s)' "$script_owner" "$base_owner" "$trust_tier"
+    return 1
+}
+
 # Verify that a manifest-declared executable/script is safe to run.
-# Usage: manifest_check_exec_trust <base_dir> <rel_path> [label]
+# Usage: manifest_check_exec_trust <base_dir> <rel_path> [label] [trust_tier]
+#   trust_tier: "root" (default, strict Tier-A only) or "cli" (Two-Tier CLI Trust: Tier-A + non-writable Tier-B).
 # Prints resolved absolute path on stdout if trusted; emits diagnostic on stderr and returns 1 otherwise.
 manifest_check_exec_trust() {
     local base_dir="$1"
     local rel_path="$2"
     local label="${3:-manifest-script}"
+    local trust_tier="${4:-root}"
     local resolved
     resolved="$(manifest_safe_child_path "$base_dir" "$rel_path")" || return 1
 
     # Always refuse world-writable scripts, even when non-root.
-    local script_perm
+    local script_perm base_perm
     script_perm="$(/usr/bin/stat -c '%a' "$resolved" 2>/dev/null || echo "")"
+    base_perm="$(/usr/bin/stat -c '%a' "$base_dir" 2>/dev/null || echo "")"
     if [[ -n "$script_perm" ]] && (( (8#${script_perm} & 8#0002) != 0 )); then
         echo "TRUST DENY [${label}]: world-writable script refused (${resolved}, mode ${script_perm})" >&2
         return 1
     fi
 
-    # Root execution trust boundary: root only executes root-owned, non-group/world-writable scripts
-    # inside a root-owned component directory (unless explicitly overridden for local testing).
+    # Root execution trust boundary.
     if [[ "${EUID:-$(id -u)}" -eq 0 && "${GEODINEUM_ALLOW_UNTRUSTED_EXEC:-0}" != "1" ]]; then
-        local base_owner script_owner
+        local base_owner script_owner deploy_user reason
         base_owner="$(/usr/bin/stat -c '%U' "$base_dir" 2>/dev/null || echo "")"
         script_owner="$(/usr/bin/stat -c '%U' "$resolved" 2>/dev/null || echo "")"
-        if [[ "$base_owner" != "root" || "$script_owner" != "root" ]]; then
-            echo "TRUST DENY [${label}]: refusing to run non-root script as root (${resolved} owned by ${script_owner}, root dir owned by ${base_owner})" >&2
-            return 1
-        fi
-        if [[ -n "$script_perm" ]] && (( (8#${script_perm} & 8#0022) != 0 )); then
-            echo "TRUST DENY [${label}]: refusing group/world-writable script as root (${resolved}, mode ${script_perm})" >&2
+        deploy_user="$(_manifest_deploy_user)"
+        if ! reason="$(_manifest_eval_root_policy "$trust_tier" "$deploy_user" "$base_owner" "$script_owner" "$base_perm" "$script_perm")"; then
+            echo "TRUST DENY [${label}]: refusing to run script as root (${resolved}: ${reason})" >&2
             return 1
         fi
     fi

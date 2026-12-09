@@ -228,7 +228,9 @@ if isinstance(cfg, dict):
                     trust_bad=$((trust_bad + 1))
                 fi
             else
-                if ! t_err="$(manifest_check_exec_trust "$mdir" "$ref_rel" "${rel_m}:${ref_kind}" 2>&1 >/dev/null)"; then
+                ref_tier="root"
+                [[ "$ref_kind" == cli.* ]] && ref_tier="cli"
+                if ! t_err="$(manifest_check_exec_trust "$mdir" "$ref_rel" "${rel_m}:${ref_kind}" "$ref_tier" 2>&1 >/dev/null)"; then
                     record FAIL "manifest-trust" "${rel_m}:${ref_kind}" "${ref_rel} — ${t_err}"
                     trust_bad=$((trust_bad + 1))
                 fi

@@ -89,11 +89,15 @@ refusing non-root helper copies when `EUID == 0`):
 
 ## Manifest trust, execution gates & continuous audit
 
-- **CLI & install trust gate (`lib/manifest-trust.sh`)**: every manifest-declared
-  CLI handler, fallback, install/uninstall step, and `health_check` is verified
-  to stay strictly inside its component root with zero `..` escapes, zero
-  symlink components, and no world-writable bits. When running as `root`, both
-  the component directory and script must be `root`-owned and non-group/world-writable.
+- **Two-tier CLI & install trust gate (`lib/manifest-trust.sh`)**: every
+  manifest-declared CLI handler, fallback, install/uninstall step, and
+  `health_check` is verified to stay strictly inside its component root with
+  zero `..` escapes, zero symlink components, and no world-writable bits. When
+  running as `root`, install/uninstall/health hooks require strict `root`-only
+  ownership (`mode & 0022 == 0`); interactive `sudo geodineum` CLI dispatch
+  permits Tier-A (`root`) or clean Tier-B (`DEPLOY_USER`, e.g. `geodeploy`)
+  handlers only when both component dir and script have zero group/world write
+  (`mode & 0022 == 0`), refusing root-checkout drift, `www-data`, and `web_*`.
 - **Optional Ed25519 manifest signing**: operators can sign `geodeploy.yaml`
   with `geodineum manifest sign <manifest> <ed25519-key>` and enforce
   verification across CLI dispatch, `service onboard`/`install`, and
