@@ -50,15 +50,34 @@ recompile. Run `geodineum --help` for the resolved command set.
 
 - **Idempotent phased install**: a single `install.sh` runs the ecosystem
   install end to end; re-running converges rather than duplicating.
-- **Manifest-driven deploy**: pulls each component, applies trigger actions
-  (chmod, opcache-clear, build, restart), and tracks the checked-out branch.
-- **Composed ValKey ACLs**: a service's declared `data.consumes` / `data.produces`
-  become least-privilege ACL grants; inter-service traffic is routed by gNode, so
-  a service needs no ACL on another's keyspace.
-- **Per-service lifecycle**: install / uninstall / health with per-service
-  locking, `on_failure` semantics, sudo gating, and an audit trail to ValKey.
-- **Auto-discovered CLI**: component verbs are dispatched straight from their
-  manifests; no central registration.
+- **Manifest-driven deploy & auto-discovery**: pulls core repos, site-local
+  checkouts, and any checkout declaring `auto.enabled: true` in its
+  `geodeploy.yaml`, applies trigger actions (chmod, opcache-clear, build,
+  restart), and enforces optional commit pinning & Ed25519 signatures.
+- **Kernel-enforced FD-relative permission convergence (`lib/safe-fs.py`)**:
+  every privileged permission, ACL, and immutable `.htaccess` sweep walks
+  component-by-component via `O_NOFOLLOW | O_DIRECTORY` `openat()` and mutates
+  only pinned file descriptors (`fchown`, `fchmod`, `FS_IOC_SETFLAGS` ioctl,
+  `/proc/self/fd` `setfacl`), eliminating root-walks-untrusted-tree TOCTOU
+  symlink/hardlink races.
+- **Composed ValKey ACLs & offline policy linter (`geodineum policy lint`)**: a
+  service's declared `data.consumes` / `data.produces` become least-privilege
+  ACL grants with automatic `%R~` read-only downgrades; `policy lint` validates
+  any manifest offline (with `--json` output for CI) and blocks ACL token
+  injection, prefix smuggling, and malformed YAML.
+- **Transactional service lifecycle (`geodineum service onboard`)**: validates
+  schema, execution/signature trust, and ACL namespace policy before running
+  locked install steps, NX-seeding `config.defaults` into ValKey (never
+  overwriting existing operator overrides), running `health_check`, and
+  publishing to the registry — with optional `--rollback-on-fail`.
+- **Manifest-to-live-state auditor (`geodineum audit`)**: verifies schema
+  compliance, ACL policy, CLI/install execution trust boundaries, optional
+  Ed25519 manifest signatures (`geodeploy.yaml.sig`), static secret-in-argv
+  hygiene, and (in `--live` mode) filesystem drift, group isolation, and live
+  ValKey ACLs.
+- **Auto-discovered, trust-gated CLI**: component verbs are dispatched straight
+  from their manifests with path-containment, non-symlink, and root-ownership
+  checks; no central registration or recompile.
 - **Multi-node constellations**: several nodes share one ValKey brain over a
   private WireGuard VPN, ValKey never touching the public internet. Every node
   gets a unique node id: the wizard prompts for one on a constellation join, and
@@ -102,21 +121,21 @@ Then exercise the manifest-driven surface: install the bundled reference service
 call a component verb, and inspect the registry:
 
 ```sh
-sudo geodineum service install services/hello-world/geodeploy.yaml
-geodineum gmath multiply 6 7     # → 42.0000000000000000000  (real g_math via a manifest cli verb)
-geodineum service list
+sudo geodineum service onboard services/hello-world/geodeploy.yaml
+geodineum policy lint --json geodeploy.yaml services/hello-world/geodeploy.yaml
+geodineum audit --offline --root .
 geodineum validate --all         # every geodeploy.yaml checked against the schema
 ```
 
 Authoring your own service is one `geodeploy.yaml` plus a few idempotent shell
-steps. Copy `services/hello-world/` and validate it with `geodineum validate`.
+steps. Copy `services/hello-world/`, validate it with `geodineum validate`,
+lint its ACLs with `geodineum policy lint`, and onboard it with
+`sudo geodineum service onboard`.
 
 ## Limits worth knowing
 
 - **Multi-node replica tier is experimental**: web, full and compute nodes are
   supported; a local read/write-split ValKey replica is not.
-- **No `config.defaults` seeding**: the orchestrator does not NX-seed a
-  manifest's config defaults at install time.
 - **Backup is wholesale, not per-service**: the RDB snapshot covers everything;
   per-service `backup.*` entries are introspective hints, not selective backups.
 - **Validated on a fresh Ubuntu 22.04 host**: the full install → uninstall →

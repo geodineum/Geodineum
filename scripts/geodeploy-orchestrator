@@ -19,6 +19,7 @@ set -uo pipefail
 umask 027
 
 # Cron has a minimal PATH
+# shellcheck source=/dev/null
 [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,6 +44,7 @@ if [[ -d "${GEODINEUM_REPO}/.git" && "$(/usr/bin/stat -c %U "${GEODINEUM_REPO}/.
 fi
 
 # The lib turns on set -e; if sourcing it fails, record that in the log.
+# shellcheck source=/dev/null
 if ! source "$_LIB_PATH"; then
     mkdir -p /var/log/geodineum/deploy 2>/dev/null || true
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] ORCHESTRATOR: lib source FAILED — run aborted before any deploy" \
@@ -50,6 +52,8 @@ if ! source "$_LIB_PATH"; then
     exit 1
 fi
 
+GEODEPLOY_LOG="${GEODEPLOY_LOG:-/var/log/geodineum/deploy/auto-deploy.log}"
+GEODINEUM_ROOT="${GEODINEUM_ROOT:-/opt/geodineum}"
 GEODEPLOY_LOG_DIR="$(dirname "$GEODEPLOY_LOG")"
 install -d -m 2750 -o root -g geodineum "$GEODEPLOY_LOG_DIR" 2>/dev/null || true
 
@@ -68,6 +72,7 @@ trap 'geodeploy_log "ORCHESTRATOR: aborted at line ${LINENO} (cmd: ${BASH_COMMAN
 # =============================================================================
 # Changes pulled here take effect on the next cron run.
 geodeploy_set_defaults "bash"
+# shellcheck disable=SC2034
 _GD_DIRTY="stash"
 # A cycle with any failed repo does not stamp .last-success.
 _GD_FAILED_REPOS=()
@@ -101,8 +106,10 @@ CORE_REPOS=(
 # Deploy cycle
 # =============================================================================
 
+_gd_seen_repos=$'\n''Geodineum'$'\n'
 for entry in "${CORE_REPOS[@]}"; do
     IFS='|' read -r name branch <<< "$entry"
+    _gd_seen_repos+="${name}"$'\n'
     geodeploy_repo "$name" "$branch" || { _GD_FAILED_REPOS+=("$name"); geodeploy_log "${name}: deploy FAILED (continuing)"; }
 done
 
@@ -131,9 +138,21 @@ if [[ -r "$SITE_REPOS_FILE" ]]; then
             geodeploy_log "${_sr_name}: site-repo listed but not cloned — skipped"
             continue
         fi
+        _gd_seen_repos+="${_sr_name}"$'\n'
         geodeploy_repo "$_sr_name" "${_sr_branch:-main}" || { _GD_FAILED_REPOS+=("$_sr_name"); geodeploy_log "${_sr_name}: deploy FAILED (continuing)"; }
     done < "$SITE_REPOS_FILE"
 fi
+
+# =============================================================================
+# Manifest-enrolled repos (`auto.enabled: true` in <repo>/geodeploy.yaml)
+# =============================================================================
+_gd_auto_managed=$'\n'
+while IFS='|' read -r _ar_name _ar_branch; do
+    [[ -n "$_ar_name" ]] || continue
+    _gd_seen_repos+="${_ar_name}"$'\n'
+    _gd_auto_managed+="${_ar_name}"$'\n'
+    geodeploy_repo "$_ar_name" "${_ar_branch:-main}" || { _GD_FAILED_REPOS+=("$_ar_name"); geodeploy_log "${_ar_name}: deploy FAILED (continuing)"; }
+done < <(geodeploy_discover_auto_repos "${GEODINEUM_ROOT}" "$_gd_seen_repos")
 
 # Before the perm pass, so the geodineum-dash group exists for fix_config_perms.
 geodeploy_ensure_dash_members || geodeploy_log "ensure_dash_members: FAILED (continuing)"
@@ -171,13 +190,14 @@ if [[ "$(cat "$_gd_cov_stamp" 2>/dev/null)" != "$_gd_today" ]]; then
         _gd_managed+="${entry%%|*}"$'\n'
     done
     if [[ -r "$SITE_REPOS_FILE" ]]; then
-        while IFS='|' read -r _sr_name _sr_rest || [[ -n "$_sr_name" ]]; do
+        while IFS='|' read -r _sr_name _ || [[ -n "$_sr_name" ]]; do
             _sr_name="${_sr_name%%#*}"
             _sr_name="${_sr_name//[[:space:]]/}"
             if [[ -n "$_sr_name" ]]; then _gd_managed+="${_sr_name}"$'\n'; fi
         done < "$SITE_REPOS_FILE"
     fi
 
+    _gd_managed+="${_gd_auto_managed#$'\n'}"
     _gd_unmanaged=$'\n'
     _GD_UNMANAGED_FILE="${GEODINEUM_ROOT}/unmanaged-repos.conf"
     if [[ -r "$_GD_UNMANAGED_FILE" ]]; then

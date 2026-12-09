@@ -27,6 +27,21 @@ GCORE_PATH="${GEODINEUM_ROOT}/gCore"
 VALKEY_HOST="${VALKEY_HOST:-127.0.0.1}"
 VALKEY_PORT="${VALKEY_PORT:-47445}"
 
+# Kernel-enforced FD-relative filesystem helper (safe-fs.py)
+_common_safe_fs() {
+    local cand
+    for cand in "${GEODINEUM_CLI_ROOT}/lib/safe-fs.py" "${GEODINEUM_LIB:-/usr/local/lib/geodineum}/safe-fs.py"; do
+        if [[ -f "$cand" && ! -L "$cand" ]]; then
+            if [[ "${EUID:-$(id -u)}" -eq 0 && "$(/usr/bin/stat -c %U "$cand" 2>/dev/null)" != root ]]; then
+                continue
+            fi
+            (cd / && /usr/bin/python3 -I "$cand" "$@")
+            return $?
+        fi
+    done
+    return 1
+}
+
 # =============================================================================
 # Colors
 # =============================================================================
@@ -327,15 +342,15 @@ location ~ /\.geodineum {
 }
 NGEOF
 
-    # Ownership: service root owner + geodineum group
+    # Ownership: service root owner + geodineum group (FD-relative via safe-fs.py)
     local svc_owner
     svc_owner=$(stat -c '%U' "$service_path" 2>/dev/null) || svc_owner="root"
 
-    chown -R "${svc_owner}:geodineum" "$geodineum_dir" 2>/dev/null || {
-        chown -R "${svc_owner}" "$geodineum_dir" 2>/dev/null || true
+    _common_safe_fs own-tree "$geodineum_dir" "${svc_owner}:geodineum" --anchor "$service_path" --lchown-symlinks 2>/dev/null || {
+        _common_safe_fs own-tree "$geodineum_dir" "${svc_owner}:" --anchor "$service_path" --lchown-symlinks 2>/dev/null || true
     }
-    chmod 751 "$geodineum_dir" 2>/dev/null || true
-    chmod 751 "${geodineum_dir}/credentials" 2>/dev/null || true
+    _common_safe_fs mode "$geodineum_dir" 751 --anchor "$service_path" 2>/dev/null || true
+    _common_safe_fs mode "${geodineum_dir}/credentials" 751 --anchor "$service_path" 2>/dev/null || true
 
     ensure_geodineum_group "$svc_owner" || true
 
@@ -380,10 +395,10 @@ REGEOF
 
     local svc_owner
     svc_owner=$(stat -c '%U' "$service_path" 2>/dev/null) || svc_owner="root"
-    chown -R "${svc_owner}:geodineum" "$geodineum_dir" 2>/dev/null || true
-    chmod 751 "$geodineum_dir" 2>/dev/null || true
-    chmod 751 "${geodineum_dir}/credentials" 2>/dev/null || true
-    find "$geodineum_dir" -maxdepth 1 -type f -exec chmod 640 {} \; 2>/dev/null || true
+    _common_safe_fs own-tree "$geodineum_dir" "${svc_owner}:geodineum" --anchor "$service_path" --lchown-symlinks 2>/dev/null || true
+    _common_safe_fs mode "$geodineum_dir" 751 --anchor "$service_path" 2>/dev/null || true
+    _common_safe_fs mode "${geodineum_dir}/credentials" 751 --anchor "$service_path" 2>/dev/null || true
+    _common_safe_fs mode-tree "$geodineum_dir" 640 --anchor "$service_path" --maxdepth 1 --type f 2>/dev/null || true
 
     log_success "Finalized .geodineum/ (${svc_owner}:geodineum, registered)"
     return 0

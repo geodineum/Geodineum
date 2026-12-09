@@ -1,3 +1,9 @@
+name: geodineum
+version: 1.0.0
+description: Geodineum ecosystem installer, operator CLI, and manifest contract
+tier: 1
+language: bash
+
 runtime:
   # owner intentionally omitted — geodeploy.sh resolves it from
   # GEODEPLOY_DEPLOY_USER env / DEPLOY_USER env / /etc/geodineum/deploy.env
@@ -65,4 +71,8 @@ cli:
     - name: policy lint
       handler: scripts/cli/policy-lint.sh
       description: "Lint a manifest's ValKey ACL key/stream/channel grants offline against namespace policy"
+      category: Security
+    - name: audit
+      handler: scripts/cli/audit.sh
+      description: "Audit manifests, ACL policy, execution trust, and live host permission/ACL drift"
       category: Security

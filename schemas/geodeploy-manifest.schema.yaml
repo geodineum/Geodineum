@@ -194,9 +194,10 @@ properties:
           Never hardcode upstream maintainer's account.
       group:
         type: string
-        enum: [gnode, www-data, geodineum, root]
+        enum: [gnode, www-data, geodineum, geodineum-code, geodineum-comms, geodineum-pro, geodineum_store, root]
         description: |
-          File group. PHP repos → www-data; daemon/infra → gnode; installer → geodineum.
+          File group. Shared web source → geodineum-code; daemon/infra → gnode;
+          COMMS → geodineum-comms; STORE → geodineum_store; installer → geodineum.
       service:
         type: string
         description: |
@@ -230,8 +231,13 @@ properties:
       interval:
         $ref: "#/$defs/cron_schedule"
         description: |
-          Optional per-service cron override. Omitted ⇒ uses the orchestrator's global
-          schedule. v1: schema-accepted but global schedule wins. v1.1: honored.
+          Reserved (v1: informational; the orchestrator's global schedule governs pull cadence).
+  unmanaged:
+    type: boolean
+    default: false
+    description: |
+      When true, the deploy orchestrator never pulls this checkout automatically
+      (equivalent to listing it in unmanaged-repos.conf).
 
   build:
     type: object

@@ -28,6 +28,20 @@ ACTION="${1:-plan}"
 APPLY=0; [[ "$ACTION" == close ]] && APPLY=1
 say() { echo "$HOST [site pools] $*"; }
 run() { echo "  + $*"; if (( APPLY )); then "$@"; fi; }
+_sps_safe_fs() {
+    local cand
+    for cand in "$HERE/../../lib/safe-fs.py" "/usr/local/lib/geodineum/safe-fs.py"; do
+        if [[ -f "$cand" && ! -L "$cand" ]]; then
+            if [[ $EUID -eq 0 && "$(/usr/bin/stat -c %U "$cand" 2>/dev/null)" != root ]]; then
+                continue
+            fi
+            (cd / && /usr/bin/python3 -I "$cand" "$@")
+            return $?
+        fi
+    done
+    echo "STOP: safe-fs.py missing — refusing insecure path-based chgrp" >&2
+    return 1
+}
 
 # The PHP the records run on (all one version, or the newest of them), where [_idle] lives.
 records_phpv() {
@@ -181,7 +195,8 @@ do_close() {
             id "$u" >/dev/null 2>&1 || continue
             run usermod -aG geodineum-pro "$u"
         done
-        run chgrp -R geodineum-pro "$PRO_TREE"
+        echo "  + safe-fs own-tree $PRO_TREE :geodineum-pro"
+        if (( APPLY )); then _sps_safe_fs own-tree "$PRO_TREE" ":geodineum-pro" --lchown-symlinks; fi
     else echo "  = no Pro tree"; fi
 
     say "7. PHP-FPM reload (workers pick up the groups) and apache reload"
@@ -226,7 +241,11 @@ do_reopen() {
         [[ "$g" == enabled ]] && { run systemctl enable "$f"; run systemctl restart "$f"; }
     done < "$bk/fpm-units"
     for g in $(cat "$bk/www-data.groups"); do getent group "$g" >/dev/null && run usermod -aG "$g" www-data; done
-    if [[ -f "$bk/pro-tree.group" && -d "$PRO_TREE" ]]; then run chgrp -R "$(cat "$bk/pro-tree.group")" "$PRO_TREE"; fi
+    if [[ -f "$bk/pro-tree.group" && -d "$PRO_TREE" && ! -L "$PRO_TREE" ]]; then
+        local _prev_g; _prev_g="$(cat "$bk/pro-tree.group")"
+        echo "  + safe-fs own-tree $PRO_TREE :${_prev_g}"
+        if (( APPLY )); then _sps_safe_fs own-tree "$PRO_TREE" ":${_prev_g}" --lchown-symlinks; fi
+    fi
     apache2ctl configtest >/dev/null 2>&1 || { apache2ctl configtest || true; say "STOP: apache config invalid"; exit 1; }
     for f in $(systemctl list-units 'php*-fpm.service' --state=active --no-legend | awk '{print $1}'); do run systemctl reload "$f"; done
     run systemctl reload apache2

@@ -833,17 +833,19 @@ ensure_web_perms() {
         log_dry "Locktight ${root}: dirs 750, files 640, root:www-data (uploads www-data-owned)"
         return 0
     fi
-    chown -R root:www-data "${root}/public_html"
-    find "${root}/public_html" -type d -exec chmod 750 {} +
-    find "${root}/public_html" -type f -exec chmod 640 {} +
+    _common_safe_fs own-tree "${root}/public_html" "root:www-data" --anchor "$root"
+    _common_safe_fs mode-tree "${root}/public_html" 750 --anchor "$root" --type d
+    _common_safe_fs mode-tree "${root}/public_html" 640 --anchor "$root" --type f
     # App code outside the docroot: never writable by the runtime user.
-    if [[ -d "${root}/src" ]]; then
-        chown -R root:www-data "${root}/src"
-        find "${root}/src" -type d -exec chmod 750 {} +
-        find "${root}/src" -type f -exec chmod 640 {} +
+    if [[ -d "${root}/src" && ! -L "${root}/src" ]]; then
+        _common_safe_fs own-tree "${root}/src" "root:www-data" --anchor "$root"
+        _common_safe_fs mode-tree "${root}/src" 750 --anchor "$root" --type d
+        _common_safe_fs mode-tree "${root}/src" 640 --anchor "$root" --type f
     fi
-    chown -R www-data:www-data "${root}/uploads" 2>/dev/null || true
-    chmod 750 "${root}/uploads" 2>/dev/null || true
+    if [[ -d "${root}/uploads" && ! -L "${root}/uploads" ]]; then
+        _common_safe_fs own-tree "${root}/uploads" "www-data:www-data" --anchor "$root" || true
+        _common_safe_fs mode "${root}/uploads" 750 --anchor "$root" || true
+    fi
     log_success "Permissions locked: root:www-data 750/640, no world bits"
 }
 

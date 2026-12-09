@@ -67,6 +67,44 @@ directories. Every `.htaccess` is root-owned and web-readable (so the web server
 never fails closed) and is set immutable so it cannot be overwritten by a
 compromised web process.
 
+## Kernel-enforced FD-relative permission convergence (`lib/safe-fs.py`)
+
+Privileged permission sweeps (`lib/geodeploy.sh`, `scripts/fix-permissions.sh`,
+`scripts/cli/site-pool.sh`, `scripts/cli/site-pools.sh`, `lib/common.sh`,
+`lib/service-taxonomy.sh`) never pass path strings inside writable or untrusted
+trees to `chown`, `chmod`, `chattr`, `tee`, or `setfacl`. Instead, all sweeps
+execute through `lib/safe-fs.py` (invoked via `cd / && /usr/bin/python3 -I`,
+refusing non-root helper copies when `EUID == 0`):
+
+- Every directory step is opened strictly one path component at a time from a
+  trusted `--anchor` using `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+  verifying `st_dev == anchor_dev`.
+- Files are opened with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (never
+  following symlinks, never blocking on FIFOs, ignoring special files).
+- Mutations operate directly on the pinned file descriptor (`os.fchown`,
+  `os.fchmod`, `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` ioctl for `FS_IMMUTABLE_FL`,
+  and batched `/proc/self/fd/<fd>` with `pass_fds` for `setfacl`).
+- `write-immutable` rejects hardlinks (`st_nlink > 1`), verifies inode identity
+  across writes, and re-locks `FS_IMMUTABLE_FL` in a `finally` block on error.
+
+## Manifest trust, execution gates & continuous audit
+
+- **CLI & install trust gate (`lib/manifest-trust.sh`)**: every manifest-declared
+  CLI handler, fallback, install/uninstall step, and `health_check` is verified
+  to stay strictly inside its component root with zero `..` escapes, zero
+  symlink components, and no world-writable bits. When running as `root`, both
+  the component directory and script must be `root`-owned and non-group/world-writable.
+- **Optional Ed25519 manifest signing**: operators can sign `geodeploy.yaml`
+  with `geodineum manifest sign <manifest> <ed25519-key>` and enforce
+  verification across CLI dispatch, `service onboard`/`install`, and
+  `auto.enabled` discovery by populating root-owned
+  `/etc/geodineum/manifest-allowed-signers` (or setting
+  `GEODINEUM_REQUIRE_SIGNED_MANIFEST=true`).
+- **Offline & live auditing (`geodineum audit`)**: verifies manifest schemas,
+  ACL namespace policy (`geodineum policy lint`), execution & signature trust,
+  secret-in-argv hygiene, and (in `--live` mode) `safe-fs.py --dry-run` drift,
+  group isolation allowlists, and live ValKey client ACLs.
+
 ## Threat model summary
 
 - A compromise of the **web user** can read public framework source, the

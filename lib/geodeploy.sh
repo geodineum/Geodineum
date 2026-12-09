@@ -19,6 +19,8 @@ _GD_SITE_POOL_LIB="$(dirname "${BASH_SOURCE[0]}")/site-pool.sh"
 [[ -f "$_GD_SITE_POOL_LIB" ]] && source "$_GD_SITE_POOL_LIB"
 
 _GEODEPLOY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=manifest-trust.sh
+[[ -f "${_GEODEPLOY_LIB_DIR}/manifest-trust.sh" ]] && source "${_GEODEPLOY_LIB_DIR}/manifest-trust.sh"
 if [[ -f "${_GEODEPLOY_LIB_DIR}/geodeploy-extras.sh" ]]; then
     # shellcheck source=/dev/null
     source "${_GEODEPLOY_LIB_DIR}/geodeploy-extras.sh"
@@ -1174,7 +1176,7 @@ geodeploy_ensure_helper_libs() {
     fi
     _gd_priv /usr/bin/install -d -m 0755 -o root -g root "$dst" 2>/dev/null
     local _helper
-    for _helper in bootstrap-loader.sh common.sh cli-helpers.sh manifest-registry.sh manifest-policy.sh manifest-install.sh assert-env-readable.sh safe-fs.py; do
+    for _helper in bootstrap-loader.sh common.sh cli-helpers.sh manifest-registry.sh manifest-policy.sh manifest-install.sh manifest-trust.sh assert-env-readable.sh safe-fs.py; do
         [[ -f "${src}/${_helper}" && ! -L "${src}/${_helper}" ]] || continue
         if [[ "$(_gd_owner_of "${src}/${_helper}")" != root ]]; then
             geodeploy_log "ensure_helper_libs: WARN skipped ${_helper} (not owned by root)"
@@ -2002,6 +2004,64 @@ geodeploy_repo() {
         geodeploy_log "${name}: ERROR pull-failed ${local_rev}→${remote_rev}"
         return 1
     fi
+}
+
+# =============================================================================
+# Auto-deploy manifest discovery (auto.enabled: true)
+# =============================================================================
+# Discovers checkouts under <root> whose geodeploy.yaml declares `auto.enabled: true`
+# (and not `unmanaged: true` or listed in unmanaged-repos.conf / skip list).
+# Emits `name|branch` lines; never follows symlinked checkouts or manifests, and
+# honors manifest_verify_signature when manifest signing is active.
+geodeploy_discover_auto_repos() {
+    local root="${1:-${GEODINEUM_ROOT:-/opt/geodineum}}"
+    local skip_list="${2:-}"
+    local unmanaged_file="${root}/unmanaged-repos.conf"
+    local repo_dir name manifest parsed enabled unmanaged branch
+
+    for repo_dir in "${root}"/*/; do
+        repo_dir="${repo_dir%/}"
+        [[ -d "$repo_dir" && ! -L "$repo_dir" ]] || continue
+        [[ -d "${repo_dir}/.git" && ! -L "${repo_dir}/.git" ]] || continue
+        manifest="${repo_dir}/geodeploy.yaml"
+        [[ -f "$manifest" && ! -L "$manifest" && -r "$manifest" ]] || continue
+
+        name="$(basename "$repo_dir")"
+        if [[ -n "$skip_list" && "$skip_list" == *$'\n'"${name}"$'\n'* ]]; then
+            continue
+        fi
+        if [[ -r "$unmanaged_file" ]] && grep -qxE "[[:space:]]*${name}[[:space:]]*(#.*)?" "$unmanaged_file" 2>/dev/null; then
+            continue
+        fi
+
+        parsed="$(_gd_python3 -c '
+import sys, yaml
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = yaml.safe_load(fh) or {}
+if not isinstance(d, dict):
+    sys.exit(0)
+unmanaged = "true" if d.get("unmanaged") is True else "false"
+auto = d.get("auto") or {}
+enabled = "true" if isinstance(auto, dict) and auto.get("enabled") is True else "false"
+branch = str(auto.get("branch") or "auto") if isinstance(auto, dict) else "auto"
+if branch in ("", "null", "auto"):
+    branch = "main"
+print(f"{enabled}|{unmanaged}|{branch}")
+' "$(_gd_abspath "$manifest")" 2>/dev/null)" || continue
+
+        IFS='|' read -r enabled unmanaged branch <<< "$parsed"
+        [[ "$enabled" == "true" && "$unmanaged" != "true" ]] || continue
+
+        if declare -F manifest_verify_signature >/dev/null 2>&1; then
+            if ! manifest_verify_signature "$manifest" 2>/dev/null; then
+                geodeploy_log "${name}: WARN auto.enabled skipped (manifest signature check failed)"
+                continue
+            fi
+        fi
+
+        printf '%s|%s\n' "$name" "${branch:-main}"
+    done
+    return 0
 }
 
 # =============================================================================

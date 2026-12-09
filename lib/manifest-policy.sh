@@ -328,11 +328,12 @@ policy_compose_key_grants() {
     local manifest_path="$1"
     local site_id="$2"
     local service_name="${3:-$site_id}"
-    local ecosystem="${4:-$(policy_manifest_constellation "$manifest_path")}"
+    local ecosystem="${4:-}"
+    [[ -n "$ecosystem" ]] || ecosystem="$(policy_manifest_constellation "$manifest_path")"
 
     policy_validate_yaml "$manifest_path" || return 1
 
-    local raw interp
+    local raw interp yq_path
     local failed=0
     local out=()
 
@@ -380,11 +381,12 @@ policy_compose_channel_grants() {
     local manifest_path="$1"
     local site_id="$2"
     local service_name="${3:-$site_id}"
-    local ecosystem="${4:-$(policy_manifest_constellation "$manifest_path")}"
+    local ecosystem="${4:-}"
+    [[ -n "$ecosystem" ]] || ecosystem="$(policy_manifest_constellation "$manifest_path")"
 
     policy_validate_yaml "$manifest_path" || return 1
 
-    local raw interp
+    local raw interp yq_path
     local failed=0
     local out=()
 

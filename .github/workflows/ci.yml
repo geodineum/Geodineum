@@ -11,24 +11,45 @@ permissions:
 
 jobs:
   shell-and-python:
-    name: Shell, Safe-FS, Policy Linter & Watch Tests
+    name: Shell, Safe-FS, Policy Linter, Trust & Audit Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Python PyYAML and test dependencies
+      - name: Install Python PyYAML, jsonschema, shellcheck, and ACL tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-yaml acl
+          sudo apt-get install -y -qq python3-yaml python3-jsonschema shellcheck acl
 
       - name: Bash syntax check across all scripts
         run: |
           bash -n geodineum install.sh uninstall.sh scripts/geodeploy-orchestrator
           find lib scripts tests -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
 
+      - name: ShellCheck (-S warning) on core security & CLI libraries
+        run: |
+          shellcheck -S warning \
+            lib/manifest-policy.sh \
+            lib/manifest-trust.sh \
+            lib/manifest-install.sh \
+            scripts/cli/policy-lint.sh \
+            scripts/cli/audit.sh \
+            scripts/geodeploy-orchestrator
+
       - name: Python syntax check
         run: |
-          python3 -I -m py_compile lib/safe-fs.py scripts/*.py
+          python3 -I -B -c 'import py_compile, sys; [py_compile.compile(p, doraise=True) for p in sys.argv[1:]]' lib/safe-fs.py scripts/*.py
+
+      - name: Manifest schema validation & offline audit gate
+        run: |
+          GEODINEUM_NO_BANNER=1 ./geodineum validate geodeploy.yaml services/hello-world/geodeploy.yaml
+          GEODINEUM_NO_BANNER=1 ./geodineum audit --offline --root .
+
+      - name: Installer & uninstaller dry-run CLI smoke check
+        run: |
+          bash install.sh --help >/dev/null
+          bash uninstall.sh --help >/dev/null
+          sudo bash uninstall.sh --dry-run --keep-data --keep-users --quiet
 
       - name: Secret-in-argv static guard
         run: bash tests/no-secret-in-argv.sh
@@ -38,6 +59,15 @@ jobs:
 
       - name: Offline ACL namespace policy linter suite
         run: bash tests/policy-lint/run.sh
+
+      - name: Manifest trust & Ed25519 signature suite
+        run: bash tests/manifest-trust/run.sh
+
+      - name: Audit, NX config-seeding & transactional onboard suite
+        run: bash tests/audit-and-onboard/run.sh
+
+      - name: Manifest auto.enabled discovery suite
+        run: bash tests/auto-discover/run.sh
 
       - name: Deploy & permission regression suites
         run: |

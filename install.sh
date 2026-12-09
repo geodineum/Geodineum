@@ -3225,7 +3225,7 @@ phase_build() {
 # Install the shared helper libs to /usr/local/lib/geodineum/, the one path their consumers search.
 ensure_bootstrap_loader_installed() {
     if [[ "$DRY_RUN" == "true" ]]; then
-        log_dry "install ${LIB_DIR}/{bootstrap-loader,common,cli-helpers,manifest-registry,manifest-policy,manifest-install,assert-env-readable}.sh + safe-fs.py → /usr/local/lib/geodineum/"
+        log_dry "install ${LIB_DIR}/{bootstrap-loader,common,cli-helpers,manifest-registry,manifest-policy,manifest-install,manifest-trust,assert-env-readable}.sh + safe-fs.py → /usr/local/lib/geodineum/"
         return 0
     fi
     if [[ ! -f "${LIB_DIR}/bootstrap-loader.sh" ]]; then
@@ -3239,7 +3239,7 @@ ensure_bootstrap_loader_installed() {
         /usr/local/lib/geodineum/bootstrap-loader.sh
 
     local _helper
-    for _helper in common.sh cli-helpers.sh manifest-registry.sh manifest-policy.sh manifest-install.sh assert-env-readable.sh safe-fs.py; do
+    for _helper in common.sh cli-helpers.sh manifest-registry.sh manifest-policy.sh manifest-install.sh manifest-trust.sh assert-env-readable.sh safe-fs.py; do
         if [[ -f "${LIB_DIR}/${_helper}" ]]; then
             install -m 0755 -o root -g root \
                 "${LIB_DIR}/${_helper}" \

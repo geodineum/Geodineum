@@ -32,7 +32,7 @@ if [[ -z "$POLICY_LIB" ]]; then
     echo "ERROR: manifest-policy.sh not found" >&2
     exit 2
 fi
-# shellcheck source=../../lib/manifest-policy.sh
+# shellcheck source=/dev/null
 source "$POLICY_LIB"
 
 usage() {

@@ -23,6 +23,7 @@ LIB_DIR="${SCRIPT_DIR}/lib"
 
 # Logging helpers for commands that run before any per-command source of common.sh
 [[ -r "${LIB_DIR}/common.sh" ]] && source "${LIB_DIR}/common.sh"
+[[ -r "${LIB_DIR}/manifest-trust.sh" ]] && source "${LIB_DIR}/manifest-trust.sh"
 
 # Soft-load: --help and pre-install commands run without /etc/geodineum.
 GEODINEUM_LIB="${GEODINEUM_LIB:-/usr/local/lib/geodineum}"
@@ -135,7 +136,24 @@ _exec_handler() {
     local cmd_key="$1"
     shift
 
-    local handler_path="${CMD_ROOT[$cmd_key]}/${CMD_HANDLER[$cmd_key]}"
+    local comp_root="${CMD_ROOT[$cmd_key]}"
+    local rel_handler="${CMD_HANDLER[$cmd_key]}"
+    local handler_path
+
+    # Enforce manifest signature (when policy active) and handler containment / root-ownership trust gate.
+    if declare -F manifest_verify_signature >/dev/null 2>&1 && [[ -f "${comp_root}/geodeploy.yaml" ]]; then
+        if ! manifest_verify_signature "${comp_root}/geodeploy.yaml"; then
+            exit 1
+        fi
+    fi
+
+    if declare -F manifest_check_exec_trust >/dev/null 2>&1; then
+        if ! handler_path="$(manifest_check_exec_trust "$comp_root" "$rel_handler" "cli:${cmd_key}")"; then
+            exit 1
+        fi
+    else
+        handler_path="${comp_root}/${rel_handler}"
+    fi
 
     if [[ ! -x "$handler_path" ]]; then
         echo "Error: handler not found or not executable: ${handler_path}" >&2
@@ -167,8 +185,13 @@ _exec_handler() {
         fi
     fi
 
-    # Run the handler; exec the declared fallback if it fails.
-    local fallback_path="${CMD_ROOT[$cmd_key]}/${fallback_rel}"
+    # Run the handler; exec the declared fallback (also trust-gated) if it fails.
+    local fallback_path
+    if declare -F manifest_check_exec_trust >/dev/null 2>&1; then
+        fallback_path="$(manifest_check_exec_trust "$comp_root" "$fallback_rel" "cli:${cmd_key}:fallback" 2>/dev/null || true)"
+    else
+        fallback_path="${comp_root}/${fallback_rel}"
+    fi
     if [[ -n "$default_args" ]]; then
         # shellcheck disable=SC2086
         "$handler_path" $default_args "$@"
@@ -179,8 +202,8 @@ _exec_handler() {
     if [[ $rc -eq 0 ]]; then
         exit 0
     fi
-    if [[ ! -x "$fallback_path" ]]; then
-        echo "  Primary exited ${rc}; fallback not executable: ${fallback_path}" >&2
+    if [[ -z "$fallback_path" || ! -x "$fallback_path" ]]; then
+        echo "  Primary exited ${rc}; fallback refused or not executable: ${fallback_rel}" >&2
         exit $rc
     fi
     echo "  Primary exited ${rc}; invoking fallback: ${fallback_rel}" >&2
@@ -530,8 +553,11 @@ main() {
 Usage: geodineum service <subcommand> [args]
 
 Subcommands:
-  install <name>     Run install.steps for a service (prerequisites check,
-                     then install.steps, then install.health_check)
+  onboard <name>     Transactional onboarding: validate -> signature/trust ->
+                     ACL policy lint -> install + config.defaults NX-seed ->
+                     health_check -> manifest registry sync
+  install <name>     Run install.steps + config.defaults NX-seed + health_check
+  seed-config <name> NX-seed declared config.defaults into ValKey only
   uninstall <name>   Run uninstall.steps (use --keep-data to preserve
                      uninstall.preserve_on_keep_data paths)
   health <name>      Run install.health_check in isolation
@@ -539,10 +565,13 @@ Subcommands:
   check-prereqs <n>  Check install.prerequisites only (no mutation)
 
 Flags (where applicable):
+  --site <id>        Site/tenant identifier for policy lint & config.defaults
   --dry-run          Print what would run without executing
   --keep-data        (uninstall only) Preserve declared data paths
-  --skip-prereq      (install only) Skip prerequisites gate
-  --skip-health      (install only) Skip the health_check after steps
+  --skip-prereq      (install/onboard) Skip prerequisites gate
+  --skip-health      (install/onboard) Skip the health_check after steps
+  --skip-policy      (onboard only) Skip ACL namespace policy check
+  --rollback-on-fail (onboard only) Run uninstall.steps if install aborts
 
 Examples:
   sudo geodineum service install gmath
@@ -560,11 +589,29 @@ USAGE
                 exit 1
             }
             case "$_svc_sub" in
+                onboard)
+                    [[ $# -eq 0 ]] && { echo "Usage: geodineum service onboard <name|manifest> [--site <id>] [--dry-run] [--rollback-on-fail]" >&2; exit 2; }
+                    local _svc_target="$1" _svc_site=""; shift
+                    while [[ $# -gt 0 ]]; do
+                        case "$1" in
+                            --site)             [[ $# -ge 2 ]] || { echo "--site requires a value" >&2; exit 2; }; _svc_site="$2"; shift ;;
+                            --dry-run)          export MI_DRY_RUN=true ;;
+                            --skip-prereq)      export MI_SKIP_PREREQ=true ;;
+                            --skip-health)      export MI_SKIP_HEALTH=true ;;
+                            --skip-policy)      export MI_SKIP_POLICY=true ;;
+                            --rollback-on-fail) export MI_ROLLBACK_ON_FAIL=true ;;
+                            *) echo "Unknown flag: $1" >&2; exit 2 ;;
+                        esac
+                        shift
+                    done
+                    service_onboard "$_svc_target" "$_svc_site"
+                    ;;
                 install)
-                    [[ $# -eq 0 ]] && { echo "Usage: geodineum service install <name|manifest>" >&2; exit 2; }
+                    [[ $# -eq 0 ]] && { echo "Usage: geodineum service install <name|manifest> [--site <id>] [--dry-run]" >&2; exit 2; }
                     local _svc_target="$1"; shift
                     while [[ $# -gt 0 ]]; do
                         case "$1" in
+                            --site)        [[ $# -ge 2 ]] || { echo "--site requires a value" >&2; exit 2; }; export MI_SITE_ID="$2"; shift ;;
                             --dry-run)     export MI_DRY_RUN=true ;;
                             --skip-prereq) export MI_SKIP_PREREQ=true ;;
                             --skip-health) export MI_SKIP_HEALTH=true ;;
@@ -573,6 +620,19 @@ USAGE
                         shift
                     done
                     service_install "$_svc_target"
+                    ;;
+                seed-config)
+                    [[ $# -eq 0 ]] && { echo "Usage: geodineum service seed-config <name|manifest> [--site <id>] [--dry-run]" >&2; exit 2; }
+                    local _svc_target="$1" _svc_site=""; shift
+                    while [[ $# -gt 0 ]]; do
+                        case "$1" in
+                            --site)    [[ $# -ge 2 ]] || { echo "--site requires a value" >&2; exit 2; }; _svc_site="$2"; shift ;;
+                            --dry-run) export MI_DRY_RUN=true ;;
+                            *) echo "Unknown flag: $1" >&2; exit 2 ;;
+                        esac
+                        shift
+                    done
+                    service_seed_config_defaults "$_svc_target" "$_svc_site"
                     ;;
                 uninstall)
                     [[ $# -eq 0 ]] && { echo "Usage: geodineum service uninstall <name|manifest>" >&2; exit 2; }
@@ -693,9 +753,12 @@ USAGE
                     ;;
             esac
             ;;
+        audit)
+            exec "${SCRIPT_DIR}/scripts/cli/audit.sh" "$@"
+            ;;
         manifest)
             if [[ $# -eq 0 ]]; then
-                echo "Usage: geodineum manifest <sync|list> [...]" >&2
+                echo "Usage: geodineum manifest <sync|list|sign|verify> [...]" >&2
                 exit 2
             fi
             local subcommand="$1"; shift
@@ -704,8 +767,17 @@ USAGE
             case "$subcommand" in
                 sync) cmd_manifest_sync "$@" ;;
                 list) cmd_manifest_list "$@" ;;
+                sign)
+                    [[ $# -eq 2 ]] || { echo "Usage: geodineum manifest sign <manifest.yaml> <ed25519-private-key>" >&2; exit 2; }
+                    manifest_sign "$1" "$2" && log_success "Signed ${1} -> ${1}.sig"
+                    ;;
+                verify)
+                    [[ $# -ge 1 ]] || { echo "Usage: geodineum manifest verify <manifest.yaml> [allowed-signers]" >&2; exit 2; }
+                    manifest_verify_signature "$1" "${2:-$GEODINEUM_MANIFEST_ALLOWED_SIGNERS}" "true" \
+                        && log_success "Verified signature: ${1}.sig"
+                    ;;
                 *) echo "Unknown manifest subcommand: ${subcommand}" >&2
-                   echo "Usage: geodineum manifest <sync|list>" >&2; exit 2 ;;
+                   echo "Usage: geodineum manifest <sync|list|sign|verify>" >&2; exit 2 ;;
             esac
             ;;
         describe)
@@ -739,22 +811,24 @@ USAGE
 # Exits 0 if all are valid, 1 if any fails, 2 on usage error.
 
 cmd_validate() {
-    local schema_path="${GEODINEUM_SCHEMA_PATH:-${GEODINEUM_ROOT:-/opt/geodineum}/Geodineum/schemas/geodeploy-manifest.schema.yaml}"
+    local default_schema="${SCRIPT_DIR}/schemas/geodeploy-manifest.schema.yaml"
+    [[ -f "$default_schema" ]] || default_schema="${GEODINEUM_ROOT:-/opt/geodineum}/Geodineum/schemas/geodeploy-manifest.schema.yaml"
+    local schema_path="${GEODINEUM_SCHEMA_PATH:-$default_schema}"
     local manifests=()
     local scan_all=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --all)        scan_all=true; shift ;;
-            --schema)     schema_path="$2"; shift 2 ;;
+            --schema)     [[ $# -ge 2 ]] || { echo "--schema requires a path" >&2; exit 2; }; schema_path="$2"; shift 2 ;;
             --help|-h)
                 cat <<'EOF'
 Usage: geodineum validate <path> [path ...]
        geodineum validate --all
 
 Validate one or more geodeploy.yaml manifests against the canonical schema
-(geodeploy-manifest.schema.yaml). Reports per-file pass/fail with a short
-diagnostic on failure.
+(geodeploy-manifest.schema.yaml). Uses jsonschema Draft202012Validator when
+installed, with a built-in strict stdlib+PyYAML fallback when absent.
 
 Options:
   --all                 Validate every geodeploy.yaml under $GEODINEUM_ROOT
@@ -775,7 +849,7 @@ EOF
     if [[ "$scan_all" == "true" ]]; then
         local root="${GEODINEUM_ROOT:-/opt/geodineum}"
         local f
-        for f in "${root}"/*/geodeploy.yaml; do
+        for f in "${root}"/*/geodeploy.yaml "${root}"/*/services/*/geodeploy.yaml; do
             [[ -f "$f" ]] && manifests+=("$f")
         done
     fi
@@ -796,43 +870,131 @@ EOF
         exit 1
     fi
 
+    local abs_schema
+    abs_schema="$(readlink -f "$schema_path")"
+
     local pass=0 fail=0
-    local m
+    local m abs_m
     for m in "${manifests[@]}"; do
-        if python3 - "$schema_path" "$m" <<'PYEOF' 2>&1; then
-import sys, yaml
+        if [[ ! -f "$m" ]]; then
+            echo "  FAIL ${m} (file not found)"
+            fail=$((fail + 1))
+            continue
+        fi
+        abs_m="$(readlink -f "$m")"
+        if (cd / && /usr/bin/python3 -I - "$abs_schema" "$abs_m" <<'PYEOF'
+import re, sys, yaml
+
 schema_path, manifest_path = sys.argv[1], sys.argv[2]
 try:
-    import jsonschema
-except ImportError:
-    sys.stderr.write("  jsonschema not installed; run: sudo apt install python3-jsonschema && sudo pip3 install --break-system-packages 'jsonschema>=4.0'\n")
-    sys.exit(3)
-if not hasattr(jsonschema, "Draft202012Validator"):
-    sys.stderr.write(
-        "  jsonschema version is too old (no Draft202012Validator). Upgrade with:\n"
-        "    sudo pip3 install --break-system-packages 'jsonschema>=4.0'\n"
-        "  (or re-run install.sh which now handles this automatically)\n"
-    )
-    sys.exit(3)
-try:
-    with open(schema_path) as f:
+    with open(schema_path, "r", encoding="utf-8") as f:
         schema = yaml.safe_load(f)
-    with open(manifest_path) as f:
+    with open(manifest_path, "r", encoding="utf-8") as f:
         manifest = yaml.safe_load(f)
 except yaml.YAMLError as e:
     sys.stderr.write(f"  YAML parse error: {e}\n")
     sys.exit(1)
+
+# Prefer jsonschema Draft202012Validator when installed; fall back to strict built-in subset validator.
 try:
-    jsonschema.Draft202012Validator.check_schema(schema)
-    jsonschema.validate(manifest, schema)
-except jsonschema.exceptions.SchemaError as e:
-    sys.stderr.write(f"  Schema is itself invalid: {e.message}\n")
-    sys.exit(1)
-except jsonschema.ValidationError as e:
-    path = ".".join(str(p) for p in e.absolute_path) or "(root)"
-    sys.stderr.write(f"  at {path}: {e.message}\n")
+    import jsonschema
+    if hasattr(jsonschema, "Draft202012Validator"):
+        try:
+            jsonschema.Draft202012Validator.check_schema(schema)
+            jsonschema.validate(manifest, schema)
+            sys.exit(0)
+        except jsonschema.exceptions.SchemaError as e:
+            sys.stderr.write(f"  Schema is itself invalid: {e.message}\n")
+            sys.exit(1)
+        except jsonschema.ValidationError as e:
+            path = ".".join(str(p) for p in e.absolute_path) or "(root)"
+            sys.stderr.write(f"  at {path}: {e.message}\n")
+            sys.exit(1)
+except ImportError:
+    pass
+
+defs = schema.get("$defs", {})
+
+def resolve(sch):
+    while isinstance(sch, dict) and "$ref" in sch:
+        ref = sch["$ref"]
+        if not ref.startswith("#/$defs/"):
+            raise ValueError(f"unsupported $ref: {ref}")
+        key = ref[len("#/$defs/"):]
+        target = defs[key]
+        merged = dict(target)
+        for k, v in sch.items():
+            if k != "$ref":
+                merged[k] = v
+        sch = merged
+    return sch
+
+def check_type(val, t):
+    if t == "object": return isinstance(val, dict)
+    if t == "array": return isinstance(val, list)
+    if t == "string": return isinstance(val, str)
+    if t == "boolean": return isinstance(val, bool)
+    if t == "integer": return isinstance(val, int) and not isinstance(val, bool)
+    if t == "number": return isinstance(val, (int, float)) and not isinstance(val, bool)
+    return True
+
+def validate_node(val, sch, path):
+    sch = resolve(sch)
+    if "oneOf" in sch:
+        ok_count = 0
+        for sub in sch["oneOf"]:
+            try:
+                validate_node(val, sub, path)
+                ok_count += 1
+            except ValueError:
+                pass
+        if ok_count != 1:
+            raise ValueError(f"at {path}: value {val!r} did not match exactly one schema in oneOf")
+        return
+    if "type" in sch and not check_type(val, sch["type"]):
+        raise ValueError(f"at {path}: expected {sch['type']}, got {type(val).__name__}")
+    if "enum" in sch and val not in sch["enum"]:
+        raise ValueError(f"at {path}: {val!r} is not one of {sch['enum']}")
+    if isinstance(val, str):
+        if "minLength" in sch and len(val) < sch["minLength"]:
+            raise ValueError(f"at {path}: string shorter than minLength {sch['minLength']}")
+        if "maxLength" in sch and len(val) > sch["maxLength"]:
+            raise ValueError(f"at {path}: string longer than maxLength {sch['maxLength']}")
+        if "pattern" in sch and re.search(sch["pattern"], val) is None:
+            raise ValueError(f"at {path}: {val!r} does not match pattern {sch['pattern']!r}")
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if "minimum" in sch and val < sch["minimum"]:
+            raise ValueError(f"at {path}: {val} < minimum {sch['minimum']}")
+        if "maximum" in sch and val > sch["maximum"]:
+            raise ValueError(f"at {path}: {val} > maximum {sch['maximum']}")
+    if isinstance(val, list):
+        if "minItems" in sch and len(val) < sch["minItems"]:
+            raise ValueError(f"at {path}: array has fewer than {sch['minItems']} items")
+        if "items" in sch:
+            for idx, item in enumerate(val):
+                validate_node(item, sch["items"], f"{path}[{idx}]")
+    if isinstance(val, dict):
+        for req in sch.get("required", []):
+            if req not in val:
+                raise ValueError(f"at {path}: missing required property {req!r}")
+        props = sch.get("properties", {})
+        addl = sch.get("additionalProperties", True)
+        for k, v in val.items():
+            cpath = k if path == "(root)" else f"{path}.{k}"
+            if k in props:
+                validate_node(v, props[k], cpath)
+            elif addl is False:
+                raise ValueError(f"at {path}: additional property {k!r} not allowed")
+            elif isinstance(addl, dict):
+                validate_node(v, addl, cpath)
+
+try:
+    validate_node(manifest, schema, "(root)")
+except ValueError as e:
+    sys.stderr.write(f"  {e}\n")
     sys.exit(1)
 PYEOF
+        ) 2>&1; then
             echo "  OK   ${m}"
             pass=$((pass + 1))
         else
