@@ -130,7 +130,7 @@ def live(state):
 
 def items(state):
     """What a daily report may read: no nonce, no patch."""
-    return [{k: r.get(k) for k in ("id", "name", "text", "guess", "status", "first", "alerted", "decided")} for r in live(state)]
+    return [{k: r.get(k) for k in ("id", "kind", "name", "text", "guess", "status", "first", "alerted", "decided")} for r in live(state)]
 
 
 def env_file(path):
