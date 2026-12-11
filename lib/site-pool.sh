@@ -112,6 +112,7 @@ site_pool_basedir() {   # uses SP_*; prints the open_basedir value
             /opt/geodineum/Geodineum-STORE/target/release/geodineum-seal)   # until every site runs the new Sealer
     for d in $SP_EXTRA_BASEDIR; do parts+=("$d"); done
     [[ -d "$SITE_POOL_CREDS/portal-$SP_SITE_ID" ]] && parts+=("$SITE_POOL_CREDS/portal-$SP_SITE_ID")
+    [[ -f "$SITE_POOL_CREDS/${SP_SITE_ID}_code_key" ]] && parts+=("$SITE_POOL_CREDS/${SP_SITE_ID}_code_key")
     [[ "$SP_PRO" == 1 ]] && parts+=(/opt/geodineum/pro/gCore)
     local IFS=:; printf '%s' "${parts[*]}"
 }
