@@ -1,0 +1,345 @@
+{
+ "proto": 1,
+ "note": "Placeholders: @SITE@ and @OTHER@ are per-run site ids; @SUBJ_A@ and @SUBJ_B@ are per-run 64-hex subjects. Every record is replaced before use, so a run never meets an earlier run's rows.",
+ "records": {
+  "r1": {
+   "v": 1,
+   "kind": "conform.alpha",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600000000-0"
+   },
+   "ts": 1792600000000,
+   "idem": "conform:@SITE@:conform.alpha:1792600000000-0",
+   "schema_ver": 1,
+   "subject": "@SUBJ_A@",
+   "payload": "{\"amount\":\"0.98\",\"name\":\"Zoë\"}"
+  },
+  "r1b": {
+   "v": 1,
+   "kind": "conform.alpha",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600000000-0"
+   },
+   "ts": 1792600000000,
+   "idem": "conform:@SITE@:conform.alpha:1792600000000-0",
+   "schema_ver": 1,
+   "subject": "@SUBJ_A@",
+   "payload": "{\"amount\":\"1.00\",\"name\":\"Zoë\",\"note\":\"€ 😀 \\\"q\\\" \\\\ \\n\"}"
+  },
+  "r2": {
+   "v": 1,
+   "kind": "conform.alpha",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600001000-0"
+   },
+   "ts": 1792600001000,
+   "idem": "conform:@SITE@:conform.alpha:1792600001000-0",
+   "schema_ver": 1,
+   "subject": null,
+   "payload": "{\"n\":2}"
+  },
+  "r6": {
+   "v": 1,
+   "kind": "conform.alpha",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600001000-1"
+   },
+   "ts": 1792600001000,
+   "idem": "conform:@SITE@:conform.alpha:1792600001000-1",
+   "schema_ver": 1,
+   "subject": null,
+   "payload": "{\"n\":6}"
+  },
+  "r5": {
+   "v": 1,
+   "kind": "conform.alpha",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600000500-0"
+   },
+   "ts": 1792600000500,
+   "idem": "conform:@SITE@:conform.alpha:1792600000500-0",
+   "schema_ver": 1,
+   "subject": "@SUBJ_B@",
+   "payload": "{\"n\":5}"
+  },
+  "r3": {
+   "v": 1,
+   "kind": "conform.beta",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600002000-0"
+   },
+   "ts": 1792600002000,
+   "idem": "conform:@SITE@:conform.beta:1792600002000-0",
+   "schema_ver": 1,
+   "subject": "@SUBJ_A@",
+   "payload": "{\"n\":3}"
+  },
+  "r4": {
+   "v": 1,
+   "kind": "conform.gamma",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600003000-0"
+   },
+   "ts": 1792600003000,
+   "idem": "conform:@SITE@:conform.gamma:1792600003000-0",
+   "schema_ver": 1,
+   "subject": "@SUBJ_A@",
+   "payload": "{\"n\":4}"
+  },
+  "r10": {
+   "v": 1,
+   "kind": "conform.alpha",
+   "site": "@OTHER@",
+   "c": "conform",
+   "source": {
+    "stream": "@OTHER@:gnode:comms:production",
+    "id": "1792600004000-0"
+   },
+   "ts": 1792600004000,
+   "idem": "conform:@OTHER@:conform.alpha:1792600004000-0",
+   "schema_ver": 1,
+   "subject": null,
+   "payload": "{\"n\":10}"
+  },
+  "r7": {
+   "v": 1,
+   "kind": "conform.delta",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600005000-0"
+   },
+   "ts": 1792600005000,
+   "idem": "conform:@SITE@:conform.delta:1792600005000-0",
+   "schema_ver": 1,
+   "subject": null,
+   "payload": "{\"n\":7}"
+  },
+  "r8": {
+   "v": 1,
+   "kind": "conform.delta",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600005001-0"
+   },
+   "ts": 1792600005001,
+   "idem": "conform:@SITE@:conform.delta:1792600005001-0",
+   "schema_ver": 1,
+   "subject": null,
+   "payload": "{\"n\":8}"
+  },
+  "r9": {
+   "v": 1,
+   "kind": "conform.epsilon",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600006000-0"
+   },
+   "ts": 1792600006000,
+   "idem": "conform:@SITE@:conform.epsilon:1792600006000-0",
+   "schema_ver": 1,
+   "subject": null,
+   "payload": "{\"n\":9}"
+  },
+  "r11": {
+   "v": 1,
+   "kind": "conform.zeta",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600007000-0"
+   },
+   "ts": 1792600007000,
+   "idem": "conform:@SITE@:conform.zeta:1792600007000-0",
+   "schema_ver": 1,
+   "subject": "@SUBJ_A@",
+   "payload": "{\"n\":0}",
+   "path": "person/values/2026-11"
+  },
+  "r12": {
+   "v": 1,
+   "kind": "conform.zeta",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600007001-1"
+   },
+   "ts": 1792600007001,
+   "idem": "conform:@SITE@:conform.zeta:1792600007001-1",
+   "schema_ver": 1,
+   "subject": "@SUBJ_A@",
+   "payload": "{\"n\":1}",
+   "path": "person/values2/2026-11"
+  },
+  "r13": {
+   "v": 1,
+   "kind": "conform.zeta",
+   "site": "@SITE@",
+   "c": "conform",
+   "source": {
+    "stream": "@SITE@:gnode:comms:production",
+    "id": "1792600007002-2"
+   },
+   "ts": 1792600007002,
+   "idem": "conform:@SITE@:conform.zeta:1792600007002-2",
+   "schema_ver": 1,
+   "subject": "@SUBJ_B@",
+   "payload": "{\"n\":2}",
+   "path": "person/values/2026-11"
+  }
+ },
+ "load": [
+  [
+   "r1",
+   "r1",
+   "r2"
+  ],
+  [
+   "r1b",
+   "r5",
+   "r6",
+   "r3",
+   "r4",
+   "r10"
+  ],
+  [
+   "r11",
+   "r12",
+   "r13"
+  ]
+ ],
+ "list_cases": [
+  {
+   "name": "kind, own site, newest first, ts tie broken by idem descending",
+   "query": {
+    "kind": "conform.alpha",
+    "site": "@SITE@",
+    "limit": 10
+   },
+   "expect": [
+    "r6",
+    "r2",
+    "r5",
+    "r1b"
+   ]
+  },
+  {
+   "name": "since inclusive, until exclusive",
+   "query": {
+    "kind": "conform.alpha",
+    "site": "@SITE@",
+    "since": 1792600000500,
+    "until": 1792600001000,
+    "limit": 10
+   },
+   "expect": [
+    "r5"
+   ]
+  },
+  {
+   "name": "limit keeps the newest",
+   "query": {
+    "kind": "conform.alpha",
+    "site": "@SITE@",
+    "limit": 2
+   },
+   "expect": [
+    "r6",
+    "r2"
+   ]
+  },
+  {
+   "name": "another site's records never answer",
+   "query": {
+    "kind": "conform.alpha",
+    "site": "@OTHER@",
+    "limit": 10
+   },
+   "expect": [
+    "r10"
+   ]
+  },
+  {
+   "name": "a kind with no rows",
+   "query": {
+    "kind": "conform.none",
+    "site": "@SITE@",
+    "limit": 10
+   },
+   "expect": []
+  },
+  {
+   "name": "subject narrows to one person's rows",
+   "query": {
+    "kind": "conform.zeta",
+    "site": "@SITE@",
+    "subject": "@SUBJ_A@",
+    "limit": 10
+   },
+   "expect": [
+    "r12",
+    "r11"
+   ]
+  },
+  {
+   "name": "path narrows to one branch, by whole segments",
+   "query": {
+    "kind": "conform.zeta",
+    "site": "@SITE@",
+    "path": "person/values",
+    "limit": 10
+   },
+   "expect": [
+    "r13",
+    "r11"
+   ]
+  },
+  {
+   "name": "subject and path together",
+   "query": {
+    "kind": "conform.zeta",
+    "site": "@SITE@",
+    "subject": "@SUBJ_B@",
+    "path": "person/values",
+    "limit": 10
+   },
+   "expect": [
+    "r13"
+   ]
+  }
+ ],
+ "bad_lines": [
+  "not json",
+  "[1,2]",
+  "{\"op\":\"teleport\"}",
+  "{\"op\":\"get\"}"
+ ]
+}

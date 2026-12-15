@@ -12,7 +12,7 @@ request  geodineum grants request <svc> <pattern...> [--reason ...] [--ttl-hours
          Nothing else passes: a pattern can never carry another ACL rule.
 notify   one COMMS message to the operator channel (resolve: GEODINEUM_GRANTS_SITE
          → COMMS_INBOUND_SITE, default geodineum, when it has a COMMS config
-         → geodineum_com), type=alert (NEVER system —
+         → example_com), type=alert (NEVER system —
          COMMS drops those), carrying Telegram Approve/Deny buttons via
          dispatch.reply_markup
 decide   CLI: grants approve|deny <id>   (master; admin cred)

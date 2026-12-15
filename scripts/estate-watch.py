@@ -114,7 +114,7 @@ def allow_list(path):
 
 
 def is_trap(path):
-    """gShield's own honeypot lives under uploads by design. The name and marker are not enough: a file
+    """A security-hook honeypot may live under uploads by design. The name and marker are not enough: a file
     that can run anything an attacker sends is not the trap."""
     if os.path.basename(path) != ".security-trap.php":
         return False
@@ -122,7 +122,10 @@ def is_trap(path):
         text = open(path, errors="replace").read(8192)
     except OSError:
         return False
-    if "HONEYPOT TRAP" not in text and "gShield" not in text:
+    markers = ["HONEYPOT TRAP", "SECURITY_TRAP"]
+    extra = os.environ.get("ESTATE_WATCH_TRAP_MARKERS", "")
+    markers.extend(m.strip() for m in extra.split(",") if m.strip())
+    if not any(m in text for m in markers):
         return False
     return not re.search(r"\b(eval|assert|system|exec|shell_exec|passthru|popen|proc_open|move_uploaded_file|base64_decode|include|require)\b", text)
 

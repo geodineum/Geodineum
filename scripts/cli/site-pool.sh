@@ -19,7 +19,7 @@ Usage: sudo geodineum site pool <site_id> [plan|apply|verify|revert|show] [optio
 Options (apply; stored in /etc/geodineum/web/<site_id>.env and reused by later runs):
   --docroot <dir>     a docroot of this site id; repeat for a preview copy (default /var/www/<domain from id>)
   --kind wp|standalone
-  --pro | --no-pro    let the site load /opt/geodineum/pro/gCore (group geodineum-pro), or stop it
+  --ext | --no-ext    let the site load optional extensions (GEODINEUM_EXTENSIONS_DIR / GEODINEUM_EXTENSIONS_GROUP), or stop it
   --no-dash           take the site user out of geodineum-dash (kept for old records; every apply
                       does it). There is no --dash: that token reads every key, every site's
                       secrets included, so a site's PHP never holds it
@@ -39,8 +39,8 @@ DOCROOTS=() KIND="" PRO="" DASH="" MAXC="" BASEDIR="" PURGE=0 PHPARG=
 while [[ $# -gt 0 ]]; do case "$1" in
     --docroot) DOCROOTS+=("${2%/}"); shift 2 ;;
     --kind) KIND="$2"; shift 2 ;;
-    --pro) PRO=1; shift ;;
-    --no-pro) PRO=0; shift ;;
+    --ext|--pro) PRO=1; shift ;;
+    --no-ext|--no-pro) PRO=0; shift ;;
     --dash) echo "--dash: a site's PHP never holds the dashboard credential (it reads every key, every site's secrets included)" >&2; exit 2 ;;
     --no-dash) DASH=0; shift ;;
     --max-children) MAXC="$2"; shift 2 ;;
@@ -137,6 +137,10 @@ tree_acl() {   # <docroot> (FD-relative via safe-fs.py; zero TOCTOU)
     _sp_safe_fs setfacl-tree "$1" --acl-op m --default --spec "u:$U:rX,o::---" --type d 2>/dev/null || true
 }
 
+EXT_DIR="${GEODINEUM_EXTENSIONS_DIR:-/opt/geodineum/extensions}"
+EXT_GCORE="${EXT_DIR}/gCore"
+EXT_GROUP="${GEODINEUM_EXTENSIONS_GROUP:-geodineum-ext}"
+
 # Shared /opt trees the site loads, and whether its user can open them.
 shared_unreadable() {
     local p d out=()
@@ -144,7 +148,7 @@ shared_unreadable() {
         [[ -d "$p" ]] && ! runuser -u "$U" -- test -r "$p" -a -x "$p" && out+=("$p")
     done
     if [[ "$SP_PRO" == 1 ]]; then
-        for d in /opt/geodineum/pro /opt/geodineum/pro/gCore /opt/geodineum/pro/gCore/gCore-*; do
+        for d in "$EXT_DIR" "$EXT_GCORE" "$EXT_GCORE"/gCore-*; do
             [[ -d "$d" ]] && ! runuser -u "$U" -- test -r "$d" -a -x "$d" && out+=("$d")
         done
     fi
@@ -194,10 +198,10 @@ do_apply() {
     fi
     local groups="geodineum-code,geodineum-bootstrap" g want
     [[ "$SP_DASH" == 1 ]] && groups+=",geodineum-dash"
-    [[ "$SP_PRO" == 1 ]] && getent group geodineum-pro >/dev/null && groups+=",geodineum-pro"
+    [[ "$SP_PRO" == 1 ]] && getent group "$EXT_GROUP" >/dev/null && groups+=",${EXT_GROUP}"
     run usermod -aG "$groups" "$U"
-    for g in geodineum-dash geodineum-pro; do
-        want=$SP_DASH; [[ "$g" == geodineum-pro ]] && want=$SP_PRO
+    for g in geodineum-dash "$EXT_GROUP"; do
+        want=$SP_DASH; [[ "$g" == "$EXT_GROUP" ]] && want=$SP_PRO
         [[ "$want" != 1 ]] && id -nG "$U" 2>/dev/null | tr ' ' '\n' | grep -cx "$g" >/dev/null && run gpasswd -d "$U" "$g"
     done
 
@@ -315,10 +319,10 @@ do_verify() {
     local unreadable; unreadable=$(shared_unreadable)
     if [[ -z "$unreadable" ]]; then ok "$U opens every shared tree it loads"; else
         bad "$U cannot open: $(tr '\n' ' ' <<< "$unreadable")"
-        echo "       fix: sudo chgrp geodineum-code <dir>   (the shared-source group; the Pro tree is geodineum-pro once closed)"
+        echo "       fix: sudo chgrp geodineum-code <dir>   (the shared-source group; the extensions tree uses $EXT_GROUP once closed)"
     fi
-    if [[ "$SP_PRO" != 1 && -d /opt/geodineum/pro/gCore ]] && getent group geodineum-pro >/dev/null; then
-        runuser -u "$U" -- test -r /opt/geodineum/pro/gCore && bad "$U opens the Pro tree without --pro" || ok "$U cannot open the Pro tree (not Pro)"
+    if [[ "$SP_PRO" != 1 && -d "$EXT_GCORE" ]] && getent group "$EXT_GROUP" >/dev/null; then
+        runuser -u "$U" -- test -r "$EXT_GCORE" && bad "$U opens the extensions tree without --ext" || ok "$U cannot open the extensions tree (not enabled)"
     fi
     runuser -u "$U" -- test -r "$CRED" && ok "$U reads its credential" || bad "$U cannot read $CRED"
     runuser -u www-data -- test -r "$CRED" && bad "www-data still reads $CRED" || ok "www-data cannot read the credential"
@@ -333,7 +337,7 @@ do_verify() {
     local spub=/etc/geodineum/store-seal.pub sbin=/usr/local/lib/geodineum/geodineum-seal
     if [[ -f "$spub" ]]; then
         runuser -u "$U" -- test -r "$spub" && ok "$U reads STORE's sealing key" || bad "$U cannot read $spub"
-        runuser -u "$U" -- test -x "$sbin" && ok "$U runs geodineum-seal" || bad "$U cannot run $sbin (install it: Geodineum-pro scripts/install-seal-binary.sh; personal data writes are refused)"
+        runuser -u "$U" -- test -x "$sbin" && ok "$U runs geodineum-seal" || bad "$U cannot run $sbin (install the geodineum-seal helper; personal data writes are refused)"
         local m; m=$(stat -c '%u %a' "$sbin" "$(dirname "$sbin")" 2>/dev/null | tr '\n' ' ')
         [[ $m =~ ^0\ [0-7]*[0145][0145]\ 0\ [0-7]*[0145][0145]\ $ ]] && ok "geodineum-seal and its folder are root's, written by no one else" || bad "geodineum-seal or its folder is not root's alone ($m): the site refuses to run it"
         [[ "$SP_BASEDIR" != 1 ]] || { grep -qF "${sbin%/*}/" "$POOL" && ok "the pool's open_basedir includes ${sbin%/*}/" || bad "the pool's open_basedir leaves out ${sbin%/*}/ (re-run apply)"; }

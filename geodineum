@@ -74,7 +74,8 @@ discover_manifest_commands() {
     local manifest
 
     # Components may bundle services under <comp>/services/<svc>/.
-    for manifest in "${root}"/*/geodeploy.yaml "${root}"/pro/*/*/geodeploy.yaml "${root}"/*/services/*/geodeploy.yaml; do
+    local _ext_dir="${GEODINEUM_EXTENSIONS_DIR:-${root}/extensions}"
+    for manifest in "${root}"/*/geodeploy.yaml "${_ext_dir}"/*/*/geodeploy.yaml "${root}"/*/services/*/geodeploy.yaml; do
         [[ -f "$manifest" ]] || continue
 
         local comp_root

@@ -322,16 +322,17 @@ for subdir in "${GEODINEUM_ROOT}/Geodineum-BAK/backups" "${GEODINEUM_ROOT}/Geodi
     fi
 done
 
-# Release binaries of an optional file scanner keep their +x after the 640 sweep.
-gshield_rel="${GEODINEUM_ROOT}/gShield/gshield-geov/target/release"
-if [[ -d "$gshield_rel" && ! -L "$gshield_rel" ]]; then
-    for bin in gshield-file-scan gshield-file-learn gshield-learn gshield-score; do
-        if [[ -f "$gshield_rel/$bin" && ! -L "$gshield_rel/$bin" ]]; then
-            fix "gShield/${bin}: mode → 0750" \
-                safe_fs mode "$gshield_rel/$bin" 0750 --anchor "${GEODINEUM_ROOT}/gShield"
-        fi
+# Release binaries of optional nested Rust components keep their +x after the 640 sweep.
+for rel_dir in "${GEODINEUM_ROOT}"/*/*/target/release; do
+    [[ -d "$rel_dir" && ! -L "$rel_dir" ]] || continue
+    comp_anchor="${rel_dir%/*/target/release}"
+    for bin in "$rel_dir"/*; do
+        [[ -f "$bin" && ! -L "$bin" ]] || continue
+        [[ "$(head -c4 "$bin" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]] || continue
+        fix "$(basename "$comp_anchor")/$(basename "$bin"): mode → 0750" \
+            safe_fs mode "$bin" 0750 --anchor "$comp_anchor"
     done
-fi
+done
 
 # =============================================================================
 # 9. Shared source: group geodineum-code, the one source-read group (www-data is a member)
@@ -340,7 +341,11 @@ fi
 log_step "9. Shared-source component groups (geodineum-code)"
 
 getent group geodineum-code >/dev/null 2>&1 || groupadd --system geodineum-code
-for u in www-data geodine; do
+_code_consumers="www-data ${GEODINEUM_CODE_CONSUMERS:-}"
+if [[ -r /etc/geodineum/code-consumers.conf ]]; then
+    _code_consumers+=" $(awk '!/^[[:space:]]*(#|$)/ {sub(/:.*/, "", $1); print $1}' /etc/geodineum/code-consumers.conf)"
+fi
+for u in $_code_consumers; do
     id "$u" >/dev/null 2>&1 || continue
     id -nG "$u" 2>/dev/null | grep -cw geodineum-code >/dev/null && continue
     fix "Add $u to geodineum-code group" usermod -aG geodineum-code "$u"

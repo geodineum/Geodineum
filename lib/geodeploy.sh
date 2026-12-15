@@ -1080,13 +1080,24 @@ geodeploy_fix_gnode_dirs() {
 
 # Restart consumers only when a member was added: groups are fixed at process start.
 geodeploy_ensure_code_members() {
-    local u fpm added=""
+    local entry u svc fpm added=""
+    local -A svc_map=()
+    local -a consumers=(www-data)
+    local _cfg_consumers="${GEODINEUM_CODE_CONSUMERS:-}"
+    if [[ -r /etc/geodineum/code-consumers.conf ]]; then
+        _cfg_consumers+=" $(awk '!/^[[:space:]]*(#|$)/ {print $1}' /etc/geodineum/code-consumers.conf)"
+    fi
+    for entry in $_cfg_consumers; do
+        u="${entry%%:*}"
+        svc="${entry#*:}"
+        [[ "$svc" == "$entry" ]] && svc="${u}.service"
+        [[ -n "$u" && "$u" != "www-data" ]] || continue
+        consumers+=("$u")
+        svc_map["$u"]="$svc"
+    done
     getent group geodineum-code >/dev/null 2>&1 \
         || _gd_priv /usr/sbin/groupadd --system geodineum-code 2>/dev/null || true
-    # Consumers of the shared framework source. Add gshield/gsignals here when
-    # they deploy as gCore-linking services — keep in lockstep with
-    # validate-geodineum-config.sh::check_source_readable CONSUMERS.
-    for u in www-data geodine; do
+    for u in "${consumers[@]}"; do
         id "$u" >/dev/null 2>&1 || continue
         id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -cx geodineum-code >/dev/null && continue
         _gd_priv /usr/sbin/usermod -aG geodineum-code "$u" 2>/dev/null && added+=" $u"
@@ -1098,9 +1109,11 @@ geodeploy_ensure_code_members() {
         for fpm in $(geodeploy_fpm_units); do _gd_priv /usr/bin/systemctl reload "$fpm" 2>/dev/null || true; done
         _gd_priv /usr/bin/systemctl try-restart apache2 2>/dev/null || true
     fi
-    if [[ " $added " == *" geodine "* ]]; then
-        _gd_priv /usr/bin/systemctl try-restart geodine.service 2>/dev/null || true
-    fi
+    for u in $added; do
+        [[ "$u" == "www-data" ]] && continue
+        svc="${svc_map[$u]:-${u}.service}"
+        _gd_priv /usr/bin/systemctl try-restart "$svc" 2>/dev/null || true
+    done
 }
 
 # Converge geodineum-dash membership (readers of the dashboard credential); reload FPM only on change.
@@ -1629,7 +1642,7 @@ geodeploy_fix_all_credentials() {
 }
 
 # =============================================================================
-# Pro components: pro/gCore/* and pro/gNode/*
+# Optional sibling extensions: ${GEODINEUM_EXTENSIONS_DIR:-${GEODINEUM_ROOT}/pro}/{gCore,gNode}/*
 # =============================================================================
 # A `pro/<type>/<name>` line in unmanaged-repos.conf holds a checkout back.
 _gd_pro_unmanaged() {
@@ -1637,16 +1650,17 @@ _gd_pro_unmanaged() {
     grep -qxE "[[:space:]]*${1}[[:space:]]*(#.*)?" "${GEODINEUM_ROOT}/unmanaged-repos.conf"
 }
 
-# A site that can read pro/gCore runs it, so geodineum-pro limits it once that group exists.
+# An extension group limits access to optional extension libraries once that group exists.
 _gd_pro_group() {
-    if getent group geodineum-pro >/dev/null 2>&1; then echo geodineum-pro; else echo geodineum-code; fi
+    local g="${GEODINEUM_EXTENSIONS_GROUP:-geodineum-ext}"
+    if getent group "$g" >/dev/null 2>&1; then echo "$g"; else echo geodineum-code; fi
 }
 
-# The daemon rebuild marker: queued by gNode's own trigger or a pro extension's change, consumed by the gate.
+# The daemon rebuild marker: queued by gNode's own trigger or an extension's change, consumed by the gate.
 _gd_gnode_pending() { echo "$(dirname "$GEODEPLOY_LOG")/.pro-gnode-rebuild-pending"; }
 
 geodeploy_deploy_pro() {
-    local pro_root="${GEODINEUM_ROOT}/pro"
+    local pro_root="${GEODINEUM_EXTENSIONS_DIR:-${GEODINEUM_ROOT}/pro}"
     [[ -d "$pro_root" ]] || return 0
 
     local manifest="${pro_root}/manifest.yaml"

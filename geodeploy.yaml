@@ -45,6 +45,11 @@ cli:
       description: Change auto-deploy cron schedule
       requires_sudo: true
       category: Deploy
+    - name: verify receipts
+      handler: scripts/verify-receipts.sh
+      description: Verify the signed receipt stream against the published signer registry
+      requires_sudo: true
+      category: Receipts
     - name: mail records
       handler: scripts/cli/mail-records.sh
       description: Print DKIM/SPF/DMARC records for a provisioned sender domain vs live DNS

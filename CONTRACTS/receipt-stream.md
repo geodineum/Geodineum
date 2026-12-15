@@ -15,9 +15,9 @@ shared stream and still be trusted: provenance, not secrecy.
 
 | Producer | `cmd` | `cid` | `st` | Key file (private, never leaves the host) |
 |---|---|---|---|---|
-| gnode-daemon, after every keyed reply (fast lane and ordered/batch lane) | the command | the request id | `ok` \| `failed` | `/etc/geodineum/components/gnode-daemon/receipt_signing.key` (`GNODE_RECEIPT_KEY_FILE`) |
-| Geodineum-COMMS, at each message's terminal delivery outcome | `comms.deliver` | the message's stream entry id | the delivery status (`sent`, `failed`, …) | `/var/lib/geodineum-comms/receipt_signing.key` |
-| gNode-Client (PHP) `Receipt\ReceiptEmitter`, for a PHP producer that wires it | the caller's | the caller's | the caller's | the producer's own |
+| gnode-daemon, after every keyed reply (fast lane, ordered/batch lane, and relay verdicts) | the command | the request id | `ok` \| `failed` \| `refused` | `/etc/geodineum/components/gnode-daemon/receipt_signing.key` (`GNODE_RECEIPT_KEY_FILE`) |
+| Geodineum-COMMS, at each message's terminal delivery outcome | `comms.deliver` | the message's stream entry id | the delivery status (`sent`, `failed`, …) | `/var/lib/geodineum-comms/receipt_signing.key` (`COMMS_RECEIPT_KEY_FILE`) |
+| Workflow / service producers (`Receipt\ReceiptEmitter`, `gNode-ClientRS`, or `gnode-daemon receipt-sign`) | the caller's | the caller's | the caller's | `/var/lib/<service>/receipt_signing.key` (mode `0600`) |
 
 Each producer signs with its own key, so `signer` names who wrote the receipt. Signing is fail-closed: a
 producer without a key, or whose signing fails, writes no receipt. An unsigned row is never written. A
@@ -28,7 +28,7 @@ receipt that cannot be delivered never fails the work it describes.
 | Field | Meaning | Signed |
 |---|---|---|
 | `v` | schema version, `1` | yes |
-| `alg` | signature algorithm, `ed25519` | yes |
+| `alg` | post-quantum signature algorithm: `hybrid-ed25519-mldsa65` (default, required) \| `ml-dsa-65` \| `hmac-sha3-256`. Standalone `ed25519` is retired and MUST fail closed. | yes |
 | `cid` | correlation id: joins request, reply and receipt | yes |
 | `cmd` | the command or action | yes |
 | `st` | outcome | yes |
@@ -40,7 +40,7 @@ receipt that cannot be delivered never fails the work it describes.
 | `bh` | hex sha256 of the body | yes |
 | `pid`, `fid` | parent and flow id (lineage), optional; signed as empty when absent | yes |
 | `wait_ms`, `work_ms`, `model` | timing and model, optional | no |
-| `sig` | hex signature | — |
+| `sig` | hex signature (`6746` lowercase hex = `64 B` Ed25519 \|\| `3309 B` NIST FIPS 204 ML-DSA-65 for `hybrid-ed25519-mldsa65`) | — |
 | `signer` | first 8 bytes of sha256(public key), hex | — |
 
 ## Signature
@@ -49,12 +49,13 @@ The signed bytes are these lines, in this order, each `name=value\n`, UTF-8, abs
 
     v, alg, cid, cmd, st, e, ss, sn, ts, bref, bh, pid, fid
 
-`sig` = Ed25519 over those bytes, hex. `alg` is inside the signed bytes, so the scheme cannot be
-downgraded without breaking the signature. An unknown or empty `alg` fails verification.
+`sig` = Hybrid Post-Quantum `Ed25519 (RFC 8032) || ML-DSA-65 (NIST FIPS 204, deterministic, ctx = b"")` over those bytes, lowercase hex. BOTH halves MUST verify; a single-bit tamper in either half fails closed. `alg` is inside the signed bytes, so the scheme cannot be downgraded without breaking the signature. Standalone `ed25519`, unknown, or empty `alg` MUST fail verification.
+
+Legacy `ed25519:<64-hex>` keyfiles on disk are automatically upgraded on load via `SHA3-256("gnode-pq-seed-v1|gnode-receipt-mldsa65|" || ed_seed)` and atomically rewritten `0600` as `hybrid-ed25519-mldsa65:<128-hex>`.
 
 ## Key registry
 
-`{topology_ns}:gnode:receipt_pubkeys` is a hash: field = `signer`, value = `<alg>:<public key hex>`. Each
+`{topology_ns}:gnode:receipt_pubkeys` is a hash: field = `signer`, value = `<alg>:<public key hex>` (`hybrid-ed25519-mldsa65:<3968-hex>` for the `1984 B` composite key `ed25519_pk[32] || mldsa65_pk[1952]`). Each
 producer publishes its own entry at start (idempotent). A verifier resolves `signer` there, then checks
 `sig` over the signed bytes. A receipt whose signer is not in the registry is unverifiable, not valid.
 
@@ -64,7 +65,6 @@ Each producer trims the stream with `XTRIM MINID ~ <now − 30 d>` after it writ
 
 ## Conformance
 
-`receipt-vectors.json` (byte-identical in gNode `daemon/tests/`, Geodineum-COMMS `tests/` and gNode-Client
-`tests/`) holds signed receipts with their expected bytes and signatures.
+`receipt-vectors.json` (byte-identical across gNode `daemon/tests/`, `gNode-ClientRS/tests/`, Geodineum-COMMS `tests/`, gNode-Client `tests/`, and `Geodineum/CONTRACTS/`) holds the deterministic `hybrid_ed25519_mldsa65` golden vector and the `rejected_standalone_ed25519` fail-closed vector.
 Every producer asserts against it. A change to the signed format changes the vectors, in every copy, in
 one commit.

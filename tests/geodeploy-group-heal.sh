@@ -27,21 +27,21 @@ pass=0; fail=0
 is() { if [[ "$2" == "$3" ]]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1: got '$2', want '$3'"; fi; }
 calls() { grep -c -- "$1" "$PRIV" 2>/dev/null | tr -d ' '; }
 
-: > "$PRIV"; GROUPS_OF=([www-data]="www-data" [geodine]="geodineum geodineum-code")
-geodeploy_ensure_code_members
+: > "$PRIV"; GROUPS_OF=([www-data]="www-data" [worker]="geodineum geodineum-code")
+GEODINEUM_CODE_CONSUMERS="worker" geodeploy_ensure_code_members
 is "www-data joins geodineum-code with usermod from /usr/sbin" "$(calls '^/usr/sbin/usermod -aG geodineum-code www-data$')" 1
 is "PHP-FPM reloads" "$(calls '^/usr/bin/systemctl reload php8.3-fpm$')" 1
 is "Apache restarts only if it runs" "$(calls '^/usr/bin/systemctl try-restart apache2$')" 1
 is "never a plain restart (it would start a stopped Apache)" "$(calls 'systemctl restart')" 0
-is "Geodine is left alone when it did not join" "$(calls 'geodine.service')" 0
+is "extra consumer is left alone when it did not join" "$(calls 'worker.service')" 0
 
-: > "$PRIV"; GROUPS_OF=([www-data]="www-data geodineum-code" [geodine]="geodineum")
-geodeploy_ensure_code_members
-is "geodine joins" "$(calls '^/usr/sbin/usermod -aG geodineum-code geodine$')" 1
-is "and only Geodine restarts, if it runs" "$(calls '^/usr/bin/systemctl try-restart geodine.service$') $(calls apache2)" "1 0"
+: > "$PRIV"; GROUPS_OF=([www-data]="www-data geodineum-code" [worker]="geodineum")
+GEODINEUM_CODE_CONSUMERS="worker" geodeploy_ensure_code_members
+is "extra consumer joins" "$(calls '^/usr/sbin/usermod -aG geodineum-code worker$')" 1
+is "and only that consumer restarts, if it runs" "$(calls '^/usr/bin/systemctl try-restart worker.service$') $(calls apache2)" "1 0"
 
-: > "$PRIV"; GROUPS_OF=([www-data]="www-data geodineum-code" [geodine]="geodineum geodineum-code")
-geodeploy_ensure_code_members
+: > "$PRIV"; GROUPS_OF=([www-data]="www-data geodineum-code" [worker]="geodineum geodineum-code")
+GEODINEUM_CODE_CONSUMERS="worker" geodeploy_ensure_code_members
 is "both members already: nothing runs" "$(wc -l < "$PRIV" | tr -d ' ')" 0
 
 : > "$PRIV"; GROUPS_OF=([gnode]="gnode")

@@ -58,7 +58,7 @@ o=$(go); has "stays flagged until accepted" "new administrator wp2_a8cba6d178d2"
 o=$(go --accept); has "--accept records it" "accepted" "$o"
 o=$(go); none "accepted: quiet" "$o"
 
-echo '<?php // gShield honeypot' > "$SITE/wp-content/uploads/.security-trap.php"; o=$(go); none "gShield's own trap is excused" "$o"
+echo '<?php // HONEYPOT TRAP' > "$SITE/wp-content/uploads/.security-trap.php"; o=$(go); none "a security honeypot trap is excused" "$o"
 echo '<?php eval($_POST[0]);' > "$SITE/wp-content/uploads/.security-trap.php"; o=$(go); has "a file merely named like the trap is not" "PHP under uploads" "$o"; rm -f "$SITE/wp-content/uploads/.security-trap.php"
 mkdir -p "$SITE/wp-content/uploads/2026/07"; echo '<?php' > "$SITE/wp-content/uploads/2026/07/Bunk-up.php"
 o=$(go); has "07-26: PHP under uploads" "PHP under uploads" "$o"

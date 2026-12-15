@@ -605,22 +605,30 @@ phase_deploy_user() {
     if id geodineum-comms >/dev/null 2>&1; then
         usermod -aG geodineum-bootstrap geodineum-comms 2>/dev/null || true
     fi
-    if id geodine >/dev/null 2>&1; then
-        usermod -aG geodineum-bootstrap geodine 2>/dev/null || true
-    fi
 
     # Group changes reach Apache/PHP-FPM only after their restart later in the install.
     if (( _hosts_sites )); then
         usermod -aG geodineum-web    www-data 2>/dev/null || true
         usermod -aG geodineum-code   www-data 2>/dev/null || true
     fi
-    if id geodine >/dev/null 2>&1; then
-        usermod -aG geodineum-code geodine 2>/dev/null || true
+    # Optional extra consumers of shared framework source (env GEODINEUM_CODE_CONSUMERS or /etc/geodineum/code-consumers.conf).
+    local _extra_consumers="${GEODINEUM_CODE_CONSUMERS:-}"
+    if [[ -r /etc/geodineum/code-consumers.conf ]]; then
+        _extra_consumers+=" $(awk '!/^[[:space:]]*(#|$)/ {sub(/:.*/, "", $1); print $1}' /etc/geodineum/code-consumers.conf)"
     fi
+    local _cu _added_extra=""
+    for _cu in $_extra_consumers; do
+        [[ -n "$_cu" && "$_cu" != "www-data" ]] || continue
+        if id "$_cu" >/dev/null 2>&1; then
+            usermod -aG geodineum-bootstrap "$_cu" 2>/dev/null || true
+            usermod -aG geodineum-code "$_cu" 2>/dev/null || true
+            _added_extra+=", ${_cu}"
+        fi
+    done
     log_success "${DEPLOY_USER} is in groups: geodineum, geodineum-creds, geodineum-dash, geodineum-bootstrap, gnode, systemd-journal, www-data"
-    log_info "geodineum-bootstrap members: www-data, gnode, ${DEPLOY_USER}$(id geodineum-comms >/dev/null 2>&1 && echo ', geodineum-comms')$(id geodine >/dev/null 2>&1 && echo ', geodine')"
+    log_info "geodineum-bootstrap members: www-data, gnode, ${DEPLOY_USER}$(id geodineum-comms >/dev/null 2>&1 && echo ', geodineum-comms')${_added_extra}"
     log_info "geodineum-web members:       www-data (web-site creds only)"
-    log_info "geodineum-code members:      www-data$(id geodine >/dev/null 2>&1 && echo ', geodine') (shared source only)"
+    log_info "geodineum-code members:      www-data${_added_extra} (shared source only)"
 
     # Cron-driven auto-deploy has no SUDO_USER, so the deploy identity is recorded here.
     install -d -m 0751 -o root -g geodineum /etc/geodineum

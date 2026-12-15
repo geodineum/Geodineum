@@ -6,7 +6,8 @@ HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "$HERE/../../lib/site-pool.sh"
 HOST="on $(hostname -s):"
 BACKUPS=/var/backups/geodineum-site-pools
-PRO_TREE=/opt/geodineum/pro/gCore
+EXT_TREE="${GEODINEUM_EXTENSIONS_DIR:-/opt/geodineum/extensions}/gCore"
+EXT_GROUP="${GEODINEUM_EXTENSIONS_GROUP:-geodineum-ext}"
 LEAVE="geodineum-web geodineum-client geodineum-dash geodineum-bootstrap"
 
 usage() {
@@ -16,8 +17,8 @@ Usage: sudo geodineum site pools [plan|close|reopen]
   plan    (default) check every PHP vhost has its own pool and print what close would do
   close   the global PHP handler points at an unreachable [_idle] pool (503, never source),
           the shared pool and the stock www pool go, an FPM left without pools stops,
-          www-data keeps only geodineum-code, and the Pro tree becomes geodineum-pro
-          (members: the records with PRO="1")
+          www-data keeps only geodineum-code, and the extensions tree uses $EXT_GROUP
+          (members: the records with PRO="1" / --ext)
   reopen  put back what the last close changed (from its backup)
 EOF
 }
@@ -141,7 +142,7 @@ do_close() {
             [[ -f "$f" ]] && cp -p "$f" "$bk/$(cut -d/ -f4 <<< "$f")-$(basename "$f")"
         done
         id -nG www-data | tr ' ' '\n' > "$bk/www-data.groups"
-        [[ -d "$PRO_TREE" ]] && stat -c %G "$PRO_TREE" > "$bk/pro-tree.group"
+        [[ -d "$EXT_TREE" ]] && stat -c %G "$EXT_TREE" > "$bk/ext-tree.group"
         systemctl list-unit-files 'php*-fpm.service' --no-legend | awk '{print $1, $2}' > "$bk/fpm-units"
         echo "$bk" > "$BACKUPS/last-close"
     fi
@@ -188,16 +189,20 @@ do_close() {
         id -nG www-data | tr ' ' '\n' | grep -cx "$g" >/dev/null && run gpasswd -d www-data "$g"
     done
 
-    say "6. Pro tree $PRO_TREE -> group geodineum-pro"
-    if [[ -d "$PRO_TREE" ]]; then
-        getent group geodineum-pro >/dev/null || run groupadd --system geodineum-pro
-        for u in $(site_pool_flag_users PRO) geodine; do
+    say "6. Extensions tree $EXT_TREE -> group $EXT_GROUP"
+    if [[ -d "$EXT_TREE" ]]; then
+        getent group "$EXT_GROUP" >/dev/null || run groupadd --system "$EXT_GROUP"
+        local _ext_users; _ext_users="$(site_pool_flag_users PRO) ${GEODINEUM_EXTENSION_USERS:-}"
+        if [[ -r /etc/geodineum/extension-users.conf ]]; then
+            _ext_users+=" $(awk '!/^[[:space:]]*(#|$)/ {print $1}' /etc/geodineum/extension-users.conf)"
+        fi
+        for u in $_ext_users; do
             id "$u" >/dev/null 2>&1 || continue
-            run usermod -aG geodineum-pro "$u"
+            run usermod -aG "$EXT_GROUP" "$u"
         done
-        echo "  + safe-fs own-tree $PRO_TREE :geodineum-pro"
-        if (( APPLY )); then _sps_safe_fs own-tree "$PRO_TREE" ":geodineum-pro" --lchown-symlinks; fi
-    else echo "  = no Pro tree"; fi
+        echo "  + safe-fs own-tree $EXT_TREE :$EXT_GROUP"
+        if (( APPLY )); then _sps_safe_fs own-tree "$EXT_TREE" ":$EXT_GROUP" --lchown-symlinks; fi
+    else echo "  = no extensions tree"; fi
 
     say "7. PHP-FPM reload (workers pick up the groups) and apache reload"
     if (( APPLY )); then
@@ -241,15 +246,18 @@ do_reopen() {
         [[ "$g" == enabled ]] && { run systemctl enable "$f"; run systemctl restart "$f"; }
     done < "$bk/fpm-units"
     for g in $(cat "$bk/www-data.groups"); do getent group "$g" >/dev/null && run usermod -aG "$g" www-data; done
-    if [[ -f "$bk/pro-tree.group" && -d "$PRO_TREE" && ! -L "$PRO_TREE" ]]; then
-        local _prev_g; _prev_g="$(cat "$bk/pro-tree.group")"
-        echo "  + safe-fs own-tree $PRO_TREE :${_prev_g}"
-        if (( APPLY )); then _sps_safe_fs own-tree "$PRO_TREE" ":${_prev_g}" --lchown-symlinks; fi
+    local _ext_bk=""
+    [[ -f "$bk/ext-tree.group" ]] && _ext_bk="$bk/ext-tree.group"
+    [[ -z "$_ext_bk" && -f "$bk/pro-tree.group" ]] && _ext_bk="$bk/pro-tree.group"
+    if [[ -n "$_ext_bk" && -d "$EXT_TREE" && ! -L "$EXT_TREE" ]]; then
+        local _prev_g; _prev_g="$(cat "$_ext_bk")"
+        echo "  + safe-fs own-tree $EXT_TREE :${_prev_g}"
+        if (( APPLY )); then _sps_safe_fs own-tree "$EXT_TREE" ":${_prev_g}" --lchown-symlinks; fi
     fi
     apache2ctl configtest >/dev/null 2>&1 || { apache2ctl configtest || true; say "STOP: apache config invalid"; exit 1; }
     for f in $(systemctl list-units 'php*-fpm.service' --state=active --no-legend | awk '{print $1}'); do run systemctl reload "$f"; done
     run systemctl reload apache2
-    say "reopened; geodineum-pro is left in place (empty of effect: the Pro tree is back on its old group)"
+    say "reopened; $EXT_GROUP is left in place (empty of effect: the extensions tree is back on its old group)"
 }
 
 case "$ACTION" in

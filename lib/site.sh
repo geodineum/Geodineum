@@ -249,14 +249,18 @@ cmd_new_site() {
     # =================================================================
 
     local shield_script=""
-    for candidate in \
-        "${GEODINEUM_ROOT}/gShield/scripts/deploy-security.sh" \
-        "${GEODINEUM_ROOT}/gShield/scripts/deploy.sh"; do
-        if [[ -x "$candidate" ]]; then
-            shield_script="$candidate"
-            break
-        fi
-    done
+    if [[ -n "${GEODINEUM_SECURITY_HOOK:-}" && -x "${GEODINEUM_SECURITY_HOOK}" ]]; then
+        shield_script="${GEODINEUM_SECURITY_HOOK}"
+    else
+        for candidate in \
+            "/etc/geodineum/hooks.d/deploy-security.sh" \
+            "${GEODINEUM_ROOT}"/*/scripts/deploy-security.sh; do
+            if [[ -x "$candidate" ]]; then
+                shield_script="$candidate"
+                break
+            fi
+        done
+    fi
 
     if [[ -n "$shield_script" ]]; then
         log_step "Step 3/3: Security Hardening"

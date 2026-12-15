@@ -114,7 +114,7 @@ site_pool_basedir() {   # uses SP_*; prints the open_basedir value
     [[ -d "$SITE_POOL_CREDS/portal-$SP_SITE_ID" ]] && parts+=("$SITE_POOL_CREDS/portal-$SP_SITE_ID")
     [[ -f "$SITE_POOL_CREDS/${SP_SITE_ID}_code_key" ]] && parts+=("$SITE_POOL_CREDS/${SP_SITE_ID}_code_key")
     [[ -f "$SITE_POOL_CREDS/${SP_SITE_ID}_gflow_proxy_secret" ]] && parts+=("$SITE_POOL_CREDS/${SP_SITE_ID}_gflow_proxy_secret")
-    [[ "$SP_PRO" == 1 ]] && parts+=(/opt/geodineum/pro/gCore)
+    [[ "$SP_PRO" == 1 ]] && parts+=("${GEODINEUM_EXTENSIONS_DIR:-/opt/geodineum/extensions}/gCore")
     local IFS=:; printf '%s' "${parts[*]}"
 }
 
