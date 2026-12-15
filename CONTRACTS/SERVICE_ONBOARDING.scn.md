@@ -87,7 +87,7 @@ HEARTBEAT app|daemon|scheduled|gcore-service: probe-gated timer (install-heartbe
 
 ```
 XADD {<id>}:gnode:unified:<env> * id <u> t c c <cmd> ss <id> sn <node> ts <unix> p '{"_request_id":"<u>",…}'
-→ GET {<id>}:res:<u> (EX 10) → receipt {<id>}:gnode:receipts:<env> (ed25519; {geodineum}:gnode:receipt_pubkeys)
+→ GET {<id>}:res:<u> (EX 10) → receipt {<id>}:gnode:receipts:<env> (hybrid-ed25519-mldsa65; {geodineum}:gnode:receipt_pubkeys)
 · _rt <target> = relay after reach; a site is never a relay target.
 ```
 
@@ -121,7 +121,7 @@ accepted ≠ delivered: {<id>}:gnode:comms:status:<stream_id>.
 ```
 RAW-XADD · FOREIGN-PATTERN in manifest (abort) · EMPTY MANIFEST (refused) · INTEGRATE + --owner/--mail-domain (exit 2)
 · PUSH ≠ DEPLOY for /var/www · status <id> needs sudo.
-TENANT: --owner (NEW only) → gnode:tenant:<o>:sites; GNODE_TENANT_LIST_SITES; GNODE_TOPO_QUERY is not tenant-filtered.
+TENANT: --owner (NEW only) → gnode:tenant:<o>:sites; GNODE_TENANT_LIST_SITES; Horon/constellation discovery is not tenant-filtered.
 CREATES: ACL user · cred+.owner · streams ×DTAP · gnode:sites:registry · entity+labels · intent · .geodineum/ · ledger
   /etc/geodineum/registrations/<id>.tsv.  DECOMMISSION: sudo geodineum deregister <id> [--dry-run|--purge-data].
 ```

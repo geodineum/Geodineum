@@ -4,13 +4,21 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [0.2.0] — unreleased
 
-### Breaking: the one topology
+### Breaking: the one topology & post-quantum receipts
 
 - The installer declares components by name on the one topology; the manifest `gnode:` block and a constellation-aware ACL policy replace the old registration.
 - A new constellation asks for its name at install; an existing host keeps its own.
-- Cross-site discovery is GNODE_TOPO_QUERY on the constellation key; GNODE_TENANT_DISCOVER is retired.
+- Cross-site and geometric discovery run on the Horon-backed topology engine (`horon 0.21.0`) alongside zero-SCAN constellation reads and `FCALL_RO GNODE_TOPO_VERIFY`/`GNODE_TOPO_GEN`/`GNODE_TOPO_CAN_REACH`; `GNODE_TENANT_DISCOVER`, `GNODE_TOPO_QUERY`, and `GNODE_TOPO_ORDER` are retired.
+- Signed receipt streams enforce strict Hybrid Post-Quantum signatures (`hybrid-ed25519-mldsa65`, Ed25519 + NIST FIPS 204 ML-DSA-65); standalone `ed25519` receipts are retired and fail closed, and legacy keyfiles auto-upgrade on load.
 - Generic probe-gated heartbeat wrapper with units; the http probe accepts `http:<url>` and bare URLs.
 - Registration recipes rewritten for the one topology.
+
+### Added
+
+- `geodineum verify receipts` CLI verb and `scripts/verify-receipts.sh` (strict Hybrid PQ verification via `gnode-daemon receipt-verify`).
+- `CONTRACTS/store-adapter*`, `CONTRACTS/store-read-back*`, `CONTRACTS/work-distribution.scn.md`, and `CONTRACTS/receipt-vectors.json` (cross-language deterministic Hybrid PQ golden vectors).
+- Operator scripts ported & cleaned for public release: `acl-audit.sh`, `geoblock.sh`, `wp-update.sh`, `install-wp-updater.sh`, `telegram-token-check.sh`, `site-visitors.sh`, and `tests/uninstall_dry_run.sh`.
+- Two-tier CLI trust verification (`lib/manifest-trust.sh`) and `gNode-ClientRS` Rust wire client parity.
 
 
 ### Removed

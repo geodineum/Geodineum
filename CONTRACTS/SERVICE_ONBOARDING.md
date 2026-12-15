@@ -303,8 +303,7 @@ Accepted is not delivered: an `XADD` id means accepted. Delivery status mirrors 
 `--owner` exists on NEW only: `sudo geodineum register acme_api --new daemon --owner acme --env production`.
 It adds the id to `gnode:tenant:acme:sites`. List the group at daemon level:
 `FCALL GNODE_TENANT_LIST_SITES 0 acme` (`gNode/daemon/functions/gnode_site.lua`).
-Capability queries run on the constellation key and are not tenant-filtered:
-`FCALL_RO GNODE_TOPO_QUERY 1 '{geodineum}:gnode:constellation' <lo> <hi> '<filters json>' '<opts json>'`.
+Capability and geometric discovery run on the Horon-backed topology engine (`stratified_discover` / `pareto_discover`) and zero-SCAN reads of `{geodineum}:gnode:constellation*` (with `FCALL_RO GNODE_TOPO_VERIFY`, `GNODE_TOPO_GEN`, and `GNODE_TOPO_CAN_REACH`), and are not tenant-filtered.
 
 ## 11. What registering creates
 
