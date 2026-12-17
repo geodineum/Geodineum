@@ -56,7 +56,7 @@ def load_inbound_mac_key(explicit_key, env_map, key_file):
         except OSError:
             return None
         alg, sep, priv_hex = content.partition(":")
-        if sep and alg == "ed25519":
+        if sep and alg in ("hybrid-ed25519-mldsa65", "ed25519"):
             try:
                 seed = bytes.fromhex(priv_hex.strip())
             except ValueError:
@@ -100,7 +100,7 @@ def args_():
     a.add_argument("--admins", default=os.environ.get("WATCH_DECISIONS_ADMINS", ""), help="Telegram ids, comma-separated (default: COMMS_ADMIN_IDS)")
     a.add_argument("--comms-env", default=COMMS_ENV)
     a.add_argument("--inbound-key", default="", help="HMAC key authenticating COMMS inbound entries (default: COMMS_INBOUND_HMAC_KEY or --comms-key-file)")
-    a.add_argument("--comms-key-file", default=COMMS_SIGNING_KEY, help="COMMS Ed25519 signing key file used to derive the inbound HMAC key")
+    a.add_argument("--comms-key-file", default=COMMS_SIGNING_KEY, help="COMMS Hybrid PQ signing key file used to derive the inbound HMAC key")
     a.add_argument("--site", default=os.environ.get("WATCH_DECISIONS_SITE") or "geodineum", help="the operators' site: replies and the one-time message")
     a.add_argument("--env", default="production")
     a.add_argument("--group", default="")
