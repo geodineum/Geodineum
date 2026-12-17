@@ -24,8 +24,8 @@ manifest that omits a section gets the convention default.
 
 This repository is the canonical installer, the `geodineum` operator CLI, and the
 manifest contract. The components that plug into it (`gNode`, `gNode-Client`,
-`gCore`, `gTemplate`, `gCube`, `Geodineum-COMMS`, `Geodineum-BAK`) each live in
-their own repository and ship their own manifest.
+`gNode-ClientRS`, `gCore`, `gTemplate`, `gCube`, `Geodineum-COMMS`,
+`Geodineum-BAK`) each live in their own repository and ship their own manifest.
 
 ## Public build surface
 
@@ -84,11 +84,12 @@ recompile. Run `geodineum --help` for the resolved command set.
   flag-driven joins default it to the host's name, so a worker never collides
   with the master's identity.
 - **Signed extensions, your choice**: official gNode extensions are signed with
-  the project's private Ed25519 author key and verified against the public key
-  embedded in the daemon. Operators decide the policy with one variable:
-  `GNODE_SIGNED_EXT_ONLY=1` loads only officially-signed extensions (the
-  installer's default); leave it off to run your own unsigned extensions during
-  development or self-hosting.
+  the project's Ed25519 author key and verified against a rotatable
+  `AUTHOR_KEYSET` embedded in the daemon, with optional post-quantum ML-DSA-65
+  co-signatures (`extension.pq.sig`, enforced when `GNODE_EXT_REQUIRE_PQ=1`).
+  Operators decide the policy with `GNODE_SIGNED_EXT_ONLY=1` (loads only
+  officially-signed extensions, the installer's default); leave it off to run
+  your own unsigned extensions during development or self-hosting.
 
 ## Contract
 

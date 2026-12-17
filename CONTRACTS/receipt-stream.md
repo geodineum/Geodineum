@@ -15,7 +15,7 @@ shared stream and still be trusted: provenance, not secrecy.
 
 | Producer | `cmd` | `cid` | `st` | Key file (private, never leaves the host) |
 |---|---|---|---|---|
-| gnode-daemon, after every keyed reply (fast lane, ordered/batch lane, and relay verdicts) | the command | the request id | `ok` \| `failed` \| `refused` | `/etc/geodineum/components/gnode-daemon/receipt_signing.key` (`GNODE_RECEIPT_KEY_FILE`) |
+| gnode-daemon, after every keyed reply (fast lane, ordered/batch lane, relay dispatch, and relay verdicts) | the command | the request id | `ok` \| `failed` \| `refused` \| `relayed` | `/etc/geodineum/components/gnode-daemon/receipt_signing.key` (`GNODE_RECEIPT_KEY_FILE`) |
 | Geodineum-COMMS, at each message's terminal delivery outcome | `comms.deliver` | the message's stream entry id | the delivery status (`sent`, `failed`, …) | `/var/lib/geodineum-comms/receipt_signing.key` (`COMMS_RECEIPT_KEY_FILE`) |
 | Workflow / service producers (`Receipt\ReceiptEmitter`, `gNode-ClientRS`, or `gnode-daemon receipt-sign`) | the caller's | the caller's | the caller's | `/var/lib/<service>/receipt_signing.key` (mode `0600`) |
 
@@ -31,15 +31,15 @@ receipt that cannot be delivered never fails the work it describes.
 | `alg` | post-quantum signature algorithm: `hybrid-ed25519-mldsa65` (default, required) \| `ml-dsa-65` \| `hmac-sha3-256`. Standalone `ed25519` is retired and MUST fail closed. | yes |
 | `cid` | correlation id: joins request, reply and receipt | yes |
 | `cmd` | the command or action | yes |
-| `st` | outcome | yes |
+| `st` | outcome (`ok` \| `failed` \| `refused` \| `relayed` for gnode-daemon relay dispatch receipts) | yes |
 | `e` | error text; absent when there is none (signed as empty) | yes |
 | `ss` | producing site | yes |
 | `sn` | producing node | yes |
 | `ts` | completion time, ms since epoch | yes |
 | `bref` | where the body lives (e.g. the reply key) | yes |
-| `bh` | hex sha256 of the body | yes |
+| `bh` | hex sha256 of the body (for `st=relayed` dispatch receipts, commits the routing dispatch JSON) | yes |
 | `pid`, `fid` | parent and flow id (lineage), optional; signed as empty when absent | yes |
-| `wait_ms`, `work_ms`, `model` | timing and model, optional | no |
+| `wait_ms`, `work_ms`, `model`, `placement`, `rr_counter` | timing, model, and operational routing fields (`placement`, `rr_counter` on relay dispatch), optional | no |
 | `sig` | hex signature (`6746` lowercase hex = `64 B` Ed25519 \|\| `3309 B` NIST FIPS 204 ML-DSA-65 for `hybrid-ed25519-mldsa65`) | — |
 | `signer` | first 8 bytes of sha256(public key), hex | — |
 

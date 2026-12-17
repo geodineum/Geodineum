@@ -404,6 +404,23 @@ Installs the credential that `register --node` printed or wrote on the master.
 
 ---
 
+### `verify receipts` — Verify signed receipt streams (strict Hybrid PQ)
+
+Checks that receipt streams (`{site}:gnode:receipts:{env}`) are populated, that every signer in `{ns}:gnode:receipt_pubkeys` is self-consistent (`sha256(pubkey)[:8]`), and that every sampled entry verifies under strict Hybrid Post-Quantum (`hybrid-ed25519-mldsa65`: Ed25519 + NIST FIPS 204 ML-DSA-65) via `gnode-daemon receipt-verify`. Standalone `ed25519`, missing signers, and unsigned entries fail closed.
+
+```bash
+sudo geodineum verify receipts [--sample N] [--all]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--sample N` | Verify the `N` most recent entries per receipt stream (default: `200`) |
+| `--all` | Verify every entry in every receipt stream |
+
+Exits `0` only when every examined receipt and published signer verifies; see [CONTRACTS/receipt-stream.md](CONTRACTS/receipt-stream.md).
+
+---
+
 ### `schema`, `backup` — maintenance
 
 ```bash

@@ -2707,7 +2707,7 @@ provision_dashboard_acl() {
     local valkey_port="${VALKEY_PORT:-47445}"
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        log_dry "ACL SETUSER geodineum_dashboard with read-only + audit-log xadd; write ${cred_file} (0640 gnode:geodineum-dash)"
+        log_dry "ACL SETUSER geodineum_dashboard with read-only + +fcall_ro + audit-log +xadd; write ${cred_file} (0640 gnode:geodineum-dash)"
         return
     fi
 
@@ -2742,13 +2742,15 @@ provision_dashboard_acl() {
     local admin_password
     admin_password="$(cat "$admin_pwfile")"
 
-    # +xadd comes after -@write so it survives; the %W selector confines writes to the audit key.
+    # nocommands resets prior grants for deterministic re-provisioning; +xadd and +fcall_ro
+    # come after -@write/-@dangerous so they survive; the %W selector confines writes to the audit key.
     if ! REDISCLI_AUTH="$admin_password" valkey-cli -p "$valkey_port" \
         ACL SETUSER geodineum_dashboard \
         on \
         resetpass "$(valkey_pass_hash "$password")" \
         resetkeys "%R~*" "%W~geodineum:audit-log:operator-actions" \
         resetchannels \
+        nocommands \
         +@read \
         -@write -@admin -@dangerous \
         -flushall -flushdb -shutdown -debug -config -script \
@@ -2761,7 +2763,7 @@ provision_dashboard_acl() {
 
     REDISCLI_AUTH="$admin_password" valkey-cli -p "$valkey_port" ACL SAVE >/dev/null 2>&1 || true
 
-    log_success "ACL user geodineum_dashboard provisioned (read-only + audit-log xadd)"
+    log_success "ACL user geodineum_dashboard provisioned (read-only + +fcall_ro + audit-log +xadd)"
 }
 
 configure_valkey_replica() {
