@@ -99,10 +99,37 @@ if has valkey; then
         r=$(vk_as "$UA" "$PA" EXISTS "{$A}:site:content")
         [[ "$r" == 0 || "$r" == 1 ]] && ok "$A reads its own tag (control)" || bad "$A cannot read its own tag: $r"
         r=$(vk_as "$UA" "$PA" HEXISTS "{$A}:portal:email" probe); [[ "$r" == 0 || "$r" == 1 ]] && ok "$A reads its own portal accounts (control)" || bad "$A cannot read its own portal accounts: $r"
-        # the grant itself: no site may touch what is everyone's (a flush, the shared Lua libraries)
-        for c in FLUSHALL FLUSHDB "FUNCTION FLUSH" "FUNCTION DELETE gnode_core" "FUNCTION LOAD x" "SWAPDB 0 1" "CONFIG SET x y" SHUTDOWN; do
+        # the grant itself: no site may touch what is everyone's (a flush, KEYS, the shared Lua libraries)
+        for c in FLUSHALL FLUSHDB "KEYS *" "FUNCTION FLUSH" "FUNCTION DELETE gnode_core" "FUNCTION LOAD x" "SWAPDB 0 1" "CONFIG SET x y" SHUTDOWN; do
             r=$(dryrun "$UA" $c); [[ "$r" != OK ]] && ok "$A may not $c" || bad "$A's grant allows $c"
         done
+        # SCAN cross-tenant key-name leak probe: ValKey key patterns do NOT filter SCAN results.
+        # Non-site tenants (or sites with keyspace_scan: false) without +scan must be refused with NOPERM.
+        # Site tenants holding legacy +scan are probed and any visible foreign key names are explicitly reported.
+        scan_dry=$(dryrun "$UA" SCAN 0 COUNT 5)
+        scan_out=$(vk_as "$UA" "$PA" SCAN 0 COUNT 5)
+        if [[ "$scan_dry" != OK ]]; then
+            refused "$scan_out" && ok "$A SCAN 0 COUNT 5 refused (NOPERM — no cross-tenant key-name enumeration)" \
+                || bad "$A SCAN 0 COUNT 5 was not refused despite lacking +scan: ${scan_out:0:120}"
+        else
+            foreign_keys=(); foreign_sample=()
+            while IFS= read -r k; do
+                [[ -n "$k" ]] || continue
+                case "$k" in
+                    "{$A}:"*|"$A:"*|"{$C}:gnode:"*|"gnode:"*) continue ;;
+                esac
+                foreign_keys+=("$k")
+                if (( ${#foreign_sample[@]} < 3 )); then
+                    foreign_sample+=("$k")
+                fi
+            done < <(tail -n +2 <<<"$scan_out")
+            if (( ${#foreign_keys[@]} > 0 )); then
+                sample_str=$(IFS=,; echo "${foreign_sample[*]}")
+                note "$A holds +scan: SCAN 0 COUNT 5 exposed ${#foreign_keys[@]} foreign key name(s) (${sample_str}) — ValKey SCAN ignores key patterns"
+            else
+                note "$A holds +scan: SCAN 0 COUNT 5 allowed (no foreign key names in first batch, but +scan ignores key patterns)"
+            fi
+        fi
         PORTAL_A=$(ls "$CREDS"/portal-*/"$A.password" 2>/dev/null | head -1 || true)
         for ((j=0; j<N; j++)); do
             (( i == j )) && continue

@@ -300,13 +300,20 @@ if [[ "$MODE" == "live" ]]; then
         fi
     fi
 
-    # 5d. Live ValKey client ACL audit: ensure no gnode_client_* user holds wildcard '~*' or '+@all'
+    # 5d. Live ValKey client ACL audit: ensure no gnode_client_* user holds wildcard '~*', '+@all',
+    # unexpected '+keys', or unauthorized '+scan' (non-site daemons/apps without keyspace_scan: true)
     admin_pw="${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}/valkey.password"
     if [[ -r "$admin_pw" ]] && command -v valkey-cli >/dev/null 2>&1; then
         vk_port="${VALKEY_PORT:-47445}"
+        vk_host="${VALKEY_HOST:-127.0.0.1}"
         vk_pw="$(cat "$admin_pw" 2>/dev/null || true)"
         if [[ -n "$vk_pw" ]]; then
             bad_acls=""
+            scan_keys_tmp="$(mktemp "${TMPDIR:-/tmp}/geodineum-audit-acl.XXXXXX")"
+            ents_tmp="$(mktemp "${TMPDIR:-/tmp}/geodineum-audit-ents.XXXXXX")"
+            : > "$scan_keys_tmp"
+            REDISCLI_AUTH="$vk_pw" valkey-cli -h "$vk_host" -p "$vk_port" --no-auth-warning --raw \
+                HGETALL '{geodineum}:gnode:constellation:entities' > "$ents_tmp" 2>/dev/null || : > "$ents_tmp"
             while IFS= read -r acl_line; do
                 [[ "$acl_line" == "user gnode_client_"* ]] || continue
                 acl_user="${acl_line#user }"
@@ -314,11 +321,161 @@ if [[ "$MODE" == "live" ]]; then
                 if [[ " $acl_line " == *" ~* "* || " $acl_line " == *" +@all "* ]]; then
                     bad_acls+="${bad_acls:+, }${acl_user}"
                 fi
-            done < <(REDISCLI_AUTH="$vk_pw" valkey-cli -p "$vk_port" --no-auth-warning ACL LIST 2>/dev/null || true)
+                # Skip disabled users for live command-grant checks
+                [[ " $acl_line " == *" on "* ]] || continue
+                dr_scan="$(REDISCLI_AUTH="$vk_pw" valkey-cli -h "$vk_host" -p "$vk_port" --no-auth-warning --raw \
+                    ACL DRYRUN "$acl_user" SCAN 0 2>&1 | head -n 1 || true)"
+                dr_keys="$(REDISCLI_AUTH="$vk_pw" valkey-cli -h "$vk_host" -p "$vk_port" --no-auth-warning --raw \
+                    ACL DRYRUN "$acl_user" KEYS '*' 2>&1 | head -n 1 || true)"
+                printf '%s\t%s\t%s\n' "$acl_user" \
+                    "$([[ "$dr_scan" == "OK" ]] && echo 1 || echo 0)" \
+                    "$([[ "$dr_keys" == "OK" ]] && echo 1 || echo 0)" >> "$scan_keys_tmp"
+            done < <(REDISCLI_AUTH="$vk_pw" valkey-cli -h "$vk_host" -p "$vk_port" --no-auth-warning ACL LIST 2>/dev/null || true)
+
             if [[ -z "$bad_acls" ]]; then
                 record PASS "valkey-acl-live" "gnode_client_*" "no client ACL holds wildcard '~*' or '+@all'"
             else
                 record FAIL "valkey-acl-live" "gnode_client_*" "over-broad live ACL on: ${bad_acls}"
+            fi
+
+            acl_scan_summary="$( (cd / && /usr/bin/python3 -I -c '
+import glob, json, os, re, sys
+sk_path, ents_path, scan_root = sys.argv[1], sys.argv[2], sys.argv[3]
+SHAPES = {"1": "node", "2": "component", "3.1": "site", "3.2": "app", "3.3": "daemon"}
+PROFILE_SHAPE = {"web": "site", "headless": "app", "service": "daemon", "system": "daemon", "component": "daemon"}
+
+ent_shapes = {}
+el = [x.rstrip("\n") for x in open(ents_path, encoding="utf-8", errors="replace")]
+for i in range(0, len(el) - 1, 2):
+    eid, raw = el[i], el[i + 1]
+    if not eid:
+        continue
+    try:
+        d = json.loads(raw)
+    except Exception:
+        continue
+    sh = str(d.get("sh", "") or "")
+    shape = SHAPES.get(sh) or (d.get("shape") if isinstance(d.get("shape"), str) else "")
+    if shape:
+        ent_shapes[eid] = shape
+
+def parse_manifest(path):
+    ids, shape, profile, kscan = set(), "", "", None
+    in_gnode = False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.rstrip("\r\n")
+                if re.match(r"^[A-Za-z0-9_-]+:", line):
+                    in_gnode = line.startswith("gnode:")
+                m = re.match(r"^\s*keyspace_scan:\s*[\"'\'']?(true|false)[\"'\'']?(?:\s*(?:#.*)?)?$", line)
+                if m:
+                    kscan = m.group(1)
+                m = re.match(r"^profile:\s*[\"'\'']?([A-Za-z0-9_-]+)[\"'\'']?", line)
+                if m:
+                    profile = m.group(1)
+                if in_gnode:
+                    m = re.match(r"^\s+shape:\s*[\"'\'']?([A-Za-z0-9_-]+)[\"'\'']?", line)
+                    if m:
+                        shape = m.group(1)
+                    m = re.match(r"^\s+heartbeat:\s*[\"'\'']?([A-Za-z0-9_-]+)[\"'\'']?", line)
+                    if m:
+                        ids.add(m.group(1))
+                m = re.match(r"^\s*-\s*(?:id|name):\s*[\"'\'']?([A-Za-z0-9_-]+)[\"'\'']?", line)
+                if m:
+                    ids.add(m.group(1))
+    except OSError:
+        return {}
+    if not shape and profile in PROFILE_SHAPE:
+        shape = PROFILE_SHAPE[profile]
+    return {sid: {"shape": shape, "keyspace_scan": kscan} for sid in ids}
+
+mfiles = []
+disc = "/etc/geodineum/components/gnode-daemon/discovery-paths.conf"
+if os.path.isfile(disc):
+    try:
+        for l in open(disc, encoding="utf-8", errors="replace"):
+            p = l.strip()
+            if not p or p.startswith("#"):
+                continue
+            if os.path.isfile(p):
+                mfiles.append(p)
+            elif os.path.isdir(p):
+                for c in (os.path.join(p, "gnode_services.yaml"), os.path.join(p, ".geodineum", "gnode_services.yaml")):
+                    if os.path.isfile(c):
+                        mfiles.append(c)
+    except OSError:
+        pass
+
+roots = [scan_root, "/opt/geodineum", "/var/www"] + glob.glob("/home/*/gh")
+for r in roots:
+    if not r or not os.path.isdir(r):
+        continue
+    for pat in (
+        os.path.join(r, ".geodineum", "gnode_services.yaml"),
+        os.path.join(r, "*", ".geodineum", "gnode_services.yaml"),
+        os.path.join(r, "*", "*", ".geodineum", "gnode_services.yaml"),
+    ):
+        mfiles.extend(glob.glob(pat))
+
+manifests = {}
+seen = set()
+for mf in sorted(mfiles):
+    rp = os.path.realpath(mf)
+    if rp in seen:
+        continue
+    seen.add(rp)
+    for sid, info in parse_manifest(rp).items():
+        manifests.setdefault(sid, info)
+
+keys_bad, scan_bad, scan_warn = [], [], []
+for line in open(sk_path, encoding="utf-8", errors="replace"):
+    parts = line.rstrip("\n").split("\t")
+    if len(parts) != 3:
+        continue
+    u, has_scan, has_keys = parts[0], parts[1] == "1", parts[2] == "1"
+    sid = u[len("gnode_client_"):]
+    if has_keys:
+        keys_bad.append(u)
+    if has_scan:
+        m = manifests.get(sid) or {}
+        kscan = m.get("keyspace_scan")
+        shape = ent_shapes.get(sid) or m.get("shape") or ""
+        if not shape and os.path.isfile(f"/etc/geodineum/site-pools/{sid}.env"):
+            shape = "site"
+        if kscan == "true":
+            continue
+        if kscan == "false":
+            scan_bad.append(f"{u}(keyspace_scan=false)")
+        elif shape == "site":
+            continue
+        elif shape:
+            scan_bad.append(f"{u}({shape})")
+        else:
+            scan_warn.append(u)
+
+print("KEYS_BAD=" + ", ".join(keys_bad))
+print("SCAN_BAD=" + ", ".join(scan_bad))
+print("SCAN_WARN=" + ", ".join(scan_warn))
+' "$scan_keys_tmp" "$ents_tmp" "$SCAN_ROOT" 2>/dev/null) || true)"
+            rm -f "$scan_keys_tmp" "$ents_tmp"
+
+            keys_bad="$(sed -n 's/^KEYS_BAD=//p' <<< "$acl_scan_summary")"
+            scan_bad="$(sed -n 's/^SCAN_BAD=//p' <<< "$acl_scan_summary")"
+            scan_warn="$(sed -n 's/^SCAN_WARN=//p' <<< "$acl_scan_summary")"
+
+            if [[ -z "$keys_bad" ]]; then
+                record PASS "valkey-acl-keys" "gnode_client_*" "no client ACL holds unexpected '+keys'"
+            else
+                record FAIL "valkey-acl-keys" "gnode_client_*" "unexpected '+keys' grant on: ${keys_bad}"
+            fi
+
+            if [[ -n "$scan_bad" ]]; then
+                record FAIL "valkey-acl-scan" "gnode_client_*" "unauthorized '+scan' on non-site/opted-out accounts: ${scan_bad}"
+            elif [[ -n "$scan_warn" ]]; then
+                record WARN "valkey-acl-scan" "gnode_client_*" "'+scan' held by accounts with unresolved shape/manifest: ${scan_warn}"
+            else
+                record PASS "valkey-acl-scan" "gnode_client_*" "all '+scan' grants match site shape or manifest keyspace_scan: true"
             fi
         fi
     fi
