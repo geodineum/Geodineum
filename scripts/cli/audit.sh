@@ -354,6 +354,8 @@ for i in range(0, len(el) - 1, 2):
         d = json.loads(raw)
     except Exception:
         continue
+    if not isinstance(d, dict):
+        continue
     sh = str(d.get("sh", "") or "")
     shape = SHAPES.get(sh) or (d.get("shape") if isinstance(d.get("shape"), str) else "")
     if shape:
@@ -416,11 +418,12 @@ for r in roots:
         os.path.join(r, "*", ".geodineum", "gnode_services.yaml"),
         os.path.join(r, "*", "*", ".geodineum", "gnode_services.yaml"),
     ):
-        mfiles.extend(glob.glob(pat))
+        mfiles.extend(sorted(glob.glob(pat)))
 
+# what is deployed decides before a checkout: discovery paths first, then the roots in their order
 manifests = {}
 seen = set()
-for mf in sorted(mfiles):
+for mf in mfiles:
     rp = os.path.realpath(mf)
     if rp in seen:
         continue
@@ -457,6 +460,7 @@ for line in open(sk_path, encoding="utf-8", errors="replace"):
 print("KEYS_BAD=" + ", ".join(keys_bad))
 print("SCAN_BAD=" + ", ".join(scan_bad))
 print("SCAN_WARN=" + ", ".join(scan_warn))
+print("EVALUATED=1")
 ' "$scan_keys_tmp" "$ents_tmp" "$SCAN_ROOT" 2>/dev/null) || true)"
             rm -f "$scan_keys_tmp" "$ents_tmp"
 
@@ -464,14 +468,18 @@ print("SCAN_WARN=" + ", ".join(scan_warn))
             scan_bad="$(sed -n 's/^SCAN_BAD=//p' <<< "$acl_scan_summary")"
             scan_warn="$(sed -n 's/^SCAN_WARN=//p' <<< "$acl_scan_summary")"
 
-            if [[ -z "$keys_bad" ]]; then
+            if [[ "$acl_scan_summary" != *"EVALUATED=1"* ]]; then
+                record WARN "valkey-acl-keys" "gnode_client_*" "'+keys' and '+scan' grants could not be evaluated"
+            elif [[ -z "$keys_bad" ]]; then
                 record PASS "valkey-acl-keys" "gnode_client_*" "no client ACL holds unexpected '+keys'"
             else
                 record FAIL "valkey-acl-keys" "gnode_client_*" "unexpected '+keys' grant on: ${keys_bad}"
             fi
 
-            if [[ -n "$scan_bad" ]]; then
-                record FAIL "valkey-acl-scan" "gnode_client_*" "unauthorized '+scan' on non-site/opted-out accounts: ${scan_bad}"
+            if [[ "$acl_scan_summary" != *"EVALUATED=1"* ]]; then
+                :
+            elif [[ -n "$scan_bad" ]]; then
+                record FAIL "valkey-acl-scan" "gnode_client_*" "unauthorized '+scan' on non-site/opted-out accounts: ${scan_bad}${scan_warn:+; shape unknown: ${scan_warn}}"
             elif [[ -n "$scan_warn" ]]; then
                 record WARN "valkey-acl-scan" "gnode_client_*" "'+scan' held by accounts with unresolved shape/manifest: ${scan_warn}"
             else

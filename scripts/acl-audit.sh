@@ -81,6 +81,8 @@ if os.path.exists(f"{tmp}/entities"):
             d = json.loads(raw)
         except Exception:
             continue
+        if not isinstance(d, dict):
+            continue
         sh = str(d.get("sh", "") or "")
         shape = SHAPES.get(sh) or (d.get("shape") if isinstance(d.get("shape"), str) else "")
         if shape:
@@ -144,10 +146,11 @@ for root in search_roots:
         os.path.join(root, "*", ".geodineum", "gnode_services.yaml"),
         os.path.join(root, "*", "*", ".geodineum", "gnode_services.yaml"),
     ):
-        manifest_files.extend(glob.glob(pat))
+        manifest_files.extend(sorted(glob.glob(pat)))
 
+# what is deployed decides before a checkout: discovery paths first, then the roots in their order
 seen_mf = set()
-for mf in sorted(manifest_files):
+for mf in manifest_files:
     rp = os.path.realpath(mf)
     if rp in seen_mf:
         continue

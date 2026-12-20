@@ -112,20 +112,19 @@ if has valkey; then
             refused "$scan_out" && ok "$A SCAN 0 COUNT 5 refused (NOPERM — no cross-tenant key-name enumeration)" \
                 || bad "$A SCAN 0 COUNT 5 was not refused despite lacking +scan: ${scan_out:0:120}"
         else
-            foreign_keys=(); foreign_sample=()
+            # the report goes out by mail: it names whose keys showed, never a key (a key name can hold an account)
+            foreign_keys=0; foreign_tags=()
             while IFS= read -r k; do
                 [[ -n "$k" ]] || continue
                 case "$k" in
                     "{$A}:"*|"$A:"*|"{$C}:gnode:"*|"gnode:"*) continue ;;
                 esac
-                foreign_keys+=("$k")
-                if (( ${#foreign_sample[@]} < 3 )); then
-                    foreign_sample+=("$k")
-                fi
+                foreign_keys=$((foreign_keys+1))
+                t="${k%%:*}"; [[ "$t" == "{"*"}" ]] || t="(no tag)"
+                [[ " ${foreign_tags[*]} " == *" $t "* ]] || foreign_tags+=("$t")
             done < <(tail -n +2 <<<"$scan_out")
-            if (( ${#foreign_keys[@]} > 0 )); then
-                sample_str=$(IFS=,; echo "${foreign_sample[*]}")
-                note "$A holds +scan: SCAN 0 COUNT 5 exposed ${#foreign_keys[@]} foreign key name(s) (${sample_str}) — ValKey SCAN ignores key patterns"
+            if (( foreign_keys > 0 )); then
+                note "$A holds +scan: SCAN 0 COUNT 5 showed $foreign_keys key name(s) of ${foreign_tags[*]} — ValKey SCAN ignores key patterns"
             else
                 note "$A holds +scan: SCAN 0 COUNT 5 allowed (no foreign key names in first batch, but +scan ignores key patterns)"
             fi
