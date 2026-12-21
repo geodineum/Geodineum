@@ -56,8 +56,10 @@ fi
 # =============================================================================
 
 DRY_RUN="false"       # commit by default; pass --dry-run to preview
-KEEP_DATA="false"     # preserve /var/lib/valkey-gnode
-KEEP_USERS="false"    # preserve geodineum group + service users
+KEEP_DATA="false"     # preserve /var/lib/valkey
+KEEP_USERS="false"    # preserve geodineum groups + service users
+INSTALL_ROOT="${GEODINEUM_ROOT:-/opt/geodineum}"
+DEPLOY_USER_CACHED="" # captured before /etc/geodineum/deploy.env is deleted
 
 # Timers before the services they trigger.
 UNINSTALL_UNITS=(
@@ -88,16 +90,17 @@ Usage: sudo $0 [options]
 Geodineum uninstaller — symmetric inverse of install.sh.
 
 Options:
-  --dry-run        Preview actions without deleting.
-  --keep-data      Preserve /var/lib/valkey-gnode (skip data deletion prompt).
-  --keep-users     Preserve geodineum group + service users.
-  --quiet          Suppress info/success log lines (errors + warnings still print).
-  -h, --help       This message.
+  --dry-run             Preview actions without deleting.
+  --keep-data           Preserve /var/lib/valkey (skip data deletion prompt).
+  --keep-users          Preserve geodineum groups + service users.
+  --install-root <dir>  Component install root (default: ${GEODINEUM_ROOT:-/opt/geodineum}).
+  --quiet               Suppress info/success log lines (errors + warnings still print).
+  -h, --help            This message.
 
 Safety:
   Default mode is COMMIT (actually delete). Pass --dry-run to preview only.
   Active geodineum systemd units are stopped automatically.
-  Always prompts before deleting /var/lib/valkey-gnode unless --keep-data.
+  Always prompts before deleting /var/lib/valkey unless --keep-data.
 
 Exit codes:
   0   success (or dry-run completed cleanly)
@@ -146,11 +149,16 @@ do_or_dry() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --dry-run)    DRY_RUN="true"; shift ;;
-            --keep-data)  KEEP_DATA="true"; shift ;;
-            --keep-users) KEEP_USERS="true"; shift ;;
-            --quiet)      QUIET="true"; shift ;;
-            -h|--help)    usage; exit 0 ;;
+            --dry-run)      DRY_RUN="true"; shift ;;
+            --keep-data)    KEEP_DATA="true"; shift ;;
+            --keep-users)   KEEP_USERS="true"; shift ;;
+            --install-root)
+                [[ $# -ge 2 ]] || { log_error "--install-root requires a path"; exit 1; }
+                INSTALL_ROOT="${2%/}"
+                shift 2
+                ;;
+            --quiet)        QUIET="true"; shift ;;
+            -h|--help)      usage; exit 0 ;;
             *) log_error "Unknown option: $1"; usage; exit 1 ;;
         esac
     done
@@ -206,7 +214,7 @@ preflight() {
 # =============================================================================
 
 phase_systemd_stop() {
-    log_step "Phase 1/8 — systemd unit disable + stop"
+    log_step "Phase 1/9 — systemd unit disable + stop"
 
     for unit in "${UNINSTALL_UNITS[@]}"; do
         if /usr/bin/systemctl list-unit-files "$unit" 2>/dev/null | grep -q "$unit"; then
@@ -223,7 +231,7 @@ phase_systemd_stop() {
 # =============================================================================
 
 phase_systemd_remove() {
-    log_step "Phase 3/8 — systemd unit file removal"
+    log_step "Phase 3/9 — systemd unit file removal"
 
     local found_any="false"
     for glob in "${UNIT_FILE_GLOBS[@]}"; do
@@ -244,21 +252,20 @@ phase_systemd_remove() {
 }
 
 # =============================================================================
-# Phase 2: ValKey / Redis purge (apt + source-build artifacts)
+# Phase 2: ValKey purge (apt + source-build artifacts)
 # =============================================================================
 # Runs before unit-file removal so systemctl can still resolve the units.
+# Only removes ValKey packages/artifacts installed by Geodineum; leaves any
+# unrelated workstation packages (and apt autoremove) untouched.
 
 phase_valkey_redis_purge() {
-    log_step "Phase 2/8 — ValKey / Redis purge"
+    log_step "Phase 2/9 — ValKey purge"
 
-    local apt_pkgs=(redis-server redis-tools redis redis-sentinel
-                    valkey-server valkey-tools valkey)
-    local apt_units=(redis-server.service redis-server@.service
-                     redis-sentinel.service redis-sentinel@.service
-                     valkey-server.service)
+    local apt_pkgs=(valkey-server valkey-tools valkey)
+    local apt_units=(valkey-server.service)
     local source_unit="/etc/systemd/system/valkey-server.service"
 
-    for unit in "${apt_units[@]}" valkey-server.service; do
+    for unit in "${apt_units[@]}"; do
         if /usr/bin/systemctl list-unit-files "$unit" 2>/dev/null | grep -q "$unit"; then
             do_or_dry "systemctl stop ${unit}"    /usr/bin/systemctl stop "$unit" 2>/dev/null || true
             do_or_dry "systemctl disable ${unit}" /usr/bin/systemctl disable "$unit" 2>/dev/null || true
@@ -273,10 +280,10 @@ phase_valkey_redis_purge() {
         fi
     done
 
-    # Orphaned processes whose unit files are gone. SIGKILL follows SIGTERM:
+    # Orphaned valkey processes whose unit files are gone. SIGKILL follows SIGTERM:
     # an AOF flush into an already-deleted data dir blocks shutdown forever.
     local _need_kill="false"
-    for proc in valkey-server redis-server; do
+    for proc in valkey-server; do
         if /usr/bin/pgrep -f "^/usr/local/bin/${proc}\b" >/dev/null 2>&1 \
             || /usr/bin/pgrep -x "${proc}" >/dev/null 2>&1; then
             _need_kill="true"
@@ -289,7 +296,7 @@ phase_valkey_redis_purge() {
 
     if [[ "$_need_kill" == "true" ]] && [[ "$DRY_RUN" == "false" ]]; then
         sleep 2
-        for proc in valkey-server redis-server; do
+        for proc in valkey-server; do
             if /usr/bin/pgrep -f "^/usr/local/bin/${proc}\b" >/dev/null 2>&1 \
                 || /usr/bin/pgrep -x "${proc}" >/dev/null 2>&1; then
                 log_warning "${proc} ignored SIGTERM after 2s grace — escalating to SIGKILL"
@@ -309,10 +316,6 @@ phase_valkey_redis_purge() {
                     ensure_package_purgeable "$pkg" valkey /etc/valkey \
                         /var/lib/valkey "Valkey Server"
                     ;;
-                redis-server|redis-tools|redis|redis-sentinel)
-                    ensure_package_purgeable "$pkg" redis /etc/redis \
-                        /var/lib/redis "Redis Server"
-                    ;;
             esac
         done
     fi
@@ -329,16 +332,16 @@ phase_valkey_redis_purge() {
             do_or_dry "apt-get purge -y ${installed[*]}" \
                 /usr/bin/apt-get purge -y -qq "${installed[@]}" 2>/dev/null || true
         else
-            log_info "No apt-installed redis/valkey packages found."
+            log_info "No apt-installed valkey packages found."
         fi
     fi
 
-    # Clear valkey/redis statoverrides while the valkey user still exists: an
+    # Clear valkey statoverrides while the valkey user still exists: an
     # override naming a deleted user makes every later apt install abort.
     if /usr/bin/command -v dpkg-statoverride >/dev/null 2>&1; then
         local stale_paths
         stale_paths=$(/usr/bin/dpkg-statoverride --list 2>/dev/null \
-            | /usr/bin/awk '($1 == "valkey" || $2 == "valkey" || $1 == "redis" || $2 == "redis" || $NF ~ /^\/(etc|var\/(lib|log|run))\/(valkey|redis)(\/|$)/) {print $NF}')
+            | /usr/bin/awk '($1 == "valkey" || $2 == "valkey" || $NF ~ /^\/(etc|var\/(lib|log|run))\/valkey(\/|$)/) {print $NF}')
         if [[ -n "$stale_paths" ]]; then
             while IFS= read -r path; do
                 [[ -n "$path" ]] || continue
@@ -351,7 +354,6 @@ phase_valkey_redis_purge() {
     local source_artifacts=(
         "/usr/local/bin/valkey-server"
         "/usr/local/bin/valkey-cli"
-        "/usr/local/bin/redis-cli"
         "$source_unit"
     )
     local removed_unit_file="false"
@@ -361,16 +363,21 @@ phase_valkey_redis_purge() {
             [[ "$path" == "$source_unit" ]] && removed_unit_file="true"
         fi
     done
+    # Only remove /usr/local/bin/redis-cli if it is our symlink to valkey-cli.
+    if [[ -L /usr/local/bin/redis-cli ]]; then
+        local cli_target
+        cli_target=$(/usr/bin/readlink /usr/local/bin/redis-cli 2>/dev/null || true)
+        if [[ "$cli_target" == *valkey-cli ]]; then
+            do_or_dry "rm /usr/local/bin/redis-cli (symlink to valkey-cli)" \
+                /usr/bin/rm -f /usr/local/bin/redis-cli
+        fi
+    fi
     if [[ "$removed_unit_file" == "true" ]]; then
         do_or_dry "systemctl daemon-reload" /usr/bin/systemctl daemon-reload
     fi
 
     # /var/lib/valkey is left to phase_valkey_data, which honours --keep-data.
     local data_dirs=(
-        "/etc/redis"
-        "/var/lib/redis"
-        "/var/log/redis"
-        "/var/run/redis"
         "/etc/valkey"
         "/var/log/valkey"
         "/var/lib/geodineum-comms"
@@ -382,13 +389,9 @@ phase_valkey_redis_purge() {
     done
 
     if [[ "$KEEP_USERS" != "true" ]] && /usr/bin/getent passwd valkey >/dev/null 2>&1; then
-        if [[ "$DRY_RUN" == "true" ]] || confirm "Remove 'valkey' system user (source-build artifact)?" y; then
+        if [[ "$DRY_RUN" == "true" ]] || confirm "Remove 'valkey' system user (ValKey package/source artifact)?" y; then
             do_or_dry "userdel valkey" /usr/sbin/userdel valkey 2>/dev/null || true
         fi
-    fi
-
-    if /usr/bin/command -v apt-get >/dev/null 2>&1; then
-        do_or_dry "apt-get autoremove -y" /usr/bin/apt-get autoremove -y -qq 2>/dev/null || true
     fi
 }
 
@@ -397,7 +400,7 @@ phase_valkey_redis_purge() {
 # =============================================================================
 
 phase_etc_geodineum() {
-    log_step "Phase 4/8 — /etc/geodineum/ removal"
+    log_step "Phase 4/9 — /etc/geodineum/ removal"
 
     if [[ ! -d /etc/geodineum ]]; then
         log_info "/etc/geodineum/ already absent."
@@ -429,7 +432,7 @@ phase_etc_geodineum() {
 # =============================================================================
 
 phase_valkey_data() {
-    log_step "Phase 5/8 — /var/lib/valkey (data)"
+    log_step "Phase 5/9 — /var/lib/valkey (data)"
 
     # valkey.conf `dir`, which also holds the aclfile
     local data_dir="/var/lib/valkey"
@@ -470,9 +473,9 @@ phase_valkey_data() {
 # =============================================================================
 
 phase_opt_geodineum() {
-    log_step "Phase 6/8 — /opt/geodineum/ (component installs)"
+    log_step "Phase 6/9 — ${INSTALL_ROOT}/ (component installs)"
 
-    local install_root="/opt/geodineum"
+    local install_root="${INSTALL_ROOT}"
     if [[ ! -d "$install_root" ]]; then
         log_info "${install_root} already absent."
         return 0
@@ -516,7 +519,7 @@ phase_opt_geodineum() {
 # =============================================================================
 
 phase_sudoers() {
-    log_step "Phase 7/8 — sudoers drop-in removal"
+    log_step "Phase 7/9 — sudoers drop-in removal"
 
     for drop_in in \
         "/etc/sudoers.d/geodineum-deploy" \
@@ -533,11 +536,12 @@ phase_sudoers() {
 # Phase 7b: geodeploy auto-deploy cron entry
 # =============================================================================
 phase_geodeploy_cron() {
-    log_step "Phase 7b/8 — geodeploy auto-deploy cron"
+    log_step "Phase 7b/9 — geodeploy auto-deploy cron"
 
     local deploy_user=""
     if [[ -r /etc/geodineum/deploy.env ]]; then
         deploy_user=$(/usr/bin/awk -F= '/^DEPLOY_USER=/{print $2}' /etc/geodineum/deploy.env)
+        DEPLOY_USER_CACHED="$deploy_user"
     fi
 
     local cleaned=0
@@ -566,14 +570,116 @@ phase_geodeploy_cron() {
 }
 
 # =============================================================================
-# Phase 8: geodineum group + service users (operator-confirmed)
+# Phase 8: Web stack (PHP-FPM / Apache), logrotate, fail2ban & log cleanup
+# =============================================================================
+# Symmetric inverse of ensure_php_fpm, ensure_apache_hardened, Geodineum-BAK
+# logrotate configs, constellation fail2ban jails, and /var/{log,cache}/geodineum.
+
+phase_web_and_system_cleanup() {
+    log_step "Phase 8/9 — web stack restore, logrotate, fail2ban & logs"
+
+    # 1. PHP-FPM: restore stock www.conf and remove Geodineum pool + ini
+    local fpm_changed="false"
+    for pool_dir in /etc/php/*/fpm/pool.d; do
+        [[ -d "$pool_dir" ]] || continue
+        local phpv
+        phpv=$(/usr/bin/basename "$(/usr/bin/dirname "$(/usr/bin/dirname "$pool_dir")")")
+        if [[ -f "${pool_dir}/geodineum.conf" ]]; then
+            do_or_dry "rm ${pool_dir}/geodineum.conf" /usr/bin/rm -f "${pool_dir}/geodineum.conf"
+            fpm_changed="true"
+        fi
+        if [[ -f "${pool_dir}/www.conf.disabled-by-geodineum" ]]; then
+            if [[ ! -f "${pool_dir}/www.conf" ]]; then
+                do_or_dry "restore ${pool_dir}/www.conf" \
+                    /usr/bin/mv "${pool_dir}/www.conf.disabled-by-geodineum" "${pool_dir}/www.conf"
+            else
+                do_or_dry "rm stale ${pool_dir}/www.conf.disabled-by-geodineum (www.conf already exists)" \
+                    /usr/bin/rm -f "${pool_dir}/www.conf.disabled-by-geodineum"
+            fi
+            fpm_changed="true"
+        fi
+        for ini in "/etc/php/${phpv}/fpm/conf.d/95-geodineum.ini" "/etc/php/${phpv}/cli/conf.d/95-geodineum.ini"; do
+            if [[ -f "$ini" ]]; then
+                do_or_dry "rm ${ini}" /usr/bin/rm -f "$ini"
+                fpm_changed="true"
+            fi
+        done
+        if [[ "$fpm_changed" == "true" ]] && /usr/bin/systemctl is-active --quiet "php${phpv}-fpm.service" 2>/dev/null; then
+            do_or_dry "systemctl restart php${phpv}-fpm.service" \
+                /usr/bin/systemctl restart "php${phpv}-fpm.service" 2>/dev/null || true
+        fi
+    done
+
+    # 2. Apache confs installed by ensure_apache_hardened / ensure_php_fpm
+    local apache_changed="false"
+    for conf_name in geodineum-harden modsecurity-wp-exclusions geodineum-evasive geodineum-php-fpm geodineum-mpm; do
+        if [[ -L "/etc/apache2/conf-enabled/${conf_name}.conf" || -f "/etc/apache2/conf-enabled/${conf_name}.conf" ]]; then
+            if [[ -x /usr/sbin/a2disconf ]]; then
+                do_or_dry "a2disconf ${conf_name}" /usr/sbin/a2disconf -q "$conf_name" 2>/dev/null || true
+            else
+                do_or_dry "rm /etc/apache2/conf-enabled/${conf_name}.conf" \
+                    /usr/bin/rm -f "/etc/apache2/conf-enabled/${conf_name}.conf"
+            fi
+            apache_changed="true"
+        fi
+        if [[ -f "/etc/apache2/conf-available/${conf_name}.conf" ]]; then
+            do_or_dry "rm /etc/apache2/conf-available/${conf_name}.conf" \
+                /usr/bin/rm -f "/etc/apache2/conf-available/${conf_name}.conf"
+            apache_changed="true"
+        fi
+    done
+    if [[ "$apache_changed" == "true" ]] && /usr/bin/systemctl is-active --quiet apache2.service 2>/dev/null; then
+        if [[ "$DRY_RUN" == "true" ]]; then
+            log_dry "apache2ctl configtest && systemctl reload apache2.service"
+        elif [[ -x /usr/sbin/apache2ctl ]] && /usr/sbin/apache2ctl configtest >/dev/null 2>&1; then
+            /usr/bin/systemctl reload apache2.service 2>/dev/null || true
+            log_success "Reloaded apache2.service after removing Geodineum confs"
+        else
+            log_warning "apache2ctl configtest reported an issue — reload apache2 manually after review"
+        fi
+    fi
+
+    # 3. Logrotate drop-ins
+    for lr in /etc/logrotate.d/geodineum /etc/logrotate.d/logrotate-geodineum.conf /etc/logrotate.d/gcore /etc/logrotate.d/gcore-wp; do
+        if [[ -f "$lr" ]]; then
+            do_or_dry "rm ${lr}" /usr/bin/rm -f "$lr"
+        fi
+    done
+
+    # 4. Fail2ban filters & jails installed by Geodineum / gNode
+    local f2b_changed="false"
+    for f2b in \
+        /etc/fail2ban/filter.d/valkey-auth.conf \
+        /etc/fail2ban/jail.d/valkey-auth.conf \
+        /etc/fail2ban/filter.d/gnode-trap.conf \
+        /etc/fail2ban/jail.d/gnode-trap.conf; do
+        if [[ -f "$f2b" ]]; then
+            do_or_dry "rm ${f2b}" /usr/bin/rm -f "$f2b"
+            f2b_changed="true"
+        fi
+    done
+    if [[ "$f2b_changed" == "true" ]] && /usr/bin/systemctl is-active --quiet fail2ban.service 2>/dev/null; then
+        do_or_dry "systemctl reload fail2ban.service" \
+            /usr/bin/systemctl reload fail2ban.service 2>/dev/null || true
+    fi
+
+    # 5. Centralized logs & cache directories
+    for d in /var/log/geodineum /var/cache/geodineum; do
+        if [[ -d "$d" ]]; then
+            do_or_dry "rm -rf ${d}" /usr/bin/rm -rf "$d"
+        fi
+    done
+}
+
+# =============================================================================
+# Phase 9: geodineum groups + service users (operator-confirmed)
 # =============================================================================
 
 phase_users_group() {
-    log_step "Phase 8/8 — geodineum group + service users"
+    log_step "Phase 9/9 — geodineum groups + service users"
 
     if [[ "$KEEP_USERS" == "true" ]]; then
-        log_info "--keep-users passed — preserving geodineum group + service users."
+        log_info "--keep-users passed — preserving geodineum groups + service users."
         return 0
     fi
 
@@ -596,17 +702,43 @@ phase_users_group() {
         fi
     fi
 
-    # Narrowest first, broadest last; a group that still has members is kept.
-    for grp in geodineum-comms geodineum-web geodineum-client geodineum-bootstrap geodineum-dash geodineum-creds geodineum; do
+    # Remove Geodineum-added supplementary memberships (www-data and DEPLOY_USER)
+    # before deleting groups so empty groups actually get cleaned up.
+    local geod_groups=(
+        geodineum-comms
+        geodineum-code
+        geodineum-web
+        geodineum-bootstrap
+        geodineum-dash
+        geodineum-creds
+        gnode
+        geodineum
+    )
+    local detach_users=("www-data")
+    if [[ -n "${DEPLOY_USER_CACHED:-}" ]]; then
+        detach_users+=("${DEPLOY_USER_CACHED}")
+    elif [[ -n "${SUDO_USER:-}" ]]; then
+        detach_users+=("${SUDO_USER}")
+    fi
+
+    for grp in "${geod_groups[@]}"; do
         if /usr/bin/getent group "$grp" >/dev/null 2>&1; then
             local members
             members=$(/usr/bin/getent group "$grp" | /usr/bin/awk -F: '{print $4}')
-            if [[ -z "$members" ]]; then
+            if [[ -n "$members" ]]; then
+                for u in "${detach_users[@]}"; do
+                    if [[ ",${members}," == *",${u},"* ]]; then
+                        do_or_dry "gpasswd -d ${u} ${grp}" /usr/bin/gpasswd -d "$u" "$grp" >/dev/null 2>&1 || true
+                    fi
+                done
+                members=$(/usr/bin/getent group "$grp" | /usr/bin/awk -F: '{print $4}')
+            fi
+            if [[ -z "$members" ]] || [[ "$DRY_RUN" == "true" ]]; then
                 if [[ "$DRY_RUN" == "true" ]] || confirm "Remove empty group '${grp}'?" y; then
                     do_or_dry "groupdel ${grp}" /usr/sbin/groupdel "$grp" 2>/dev/null || true
                 fi
             else
-                log_warning "Group '${grp}' still has members: ${members}"
+                log_warning "Group '${grp}' still has remaining members: ${members}"
                 log_info "  (preserved — manually clean with: gpasswd -d <user> ${grp})"
             fi
         fi
@@ -655,6 +787,7 @@ main() {
     phase_valkey_data
     phase_opt_geodineum
     phase_sudoers
+    phase_web_and_system_cleanup
     phase_users_group
     print_summary
 }

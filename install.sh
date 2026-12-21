@@ -572,6 +572,12 @@ phase_deploy_user() {
 
     # One group per resource class (least privilege); www-data never joins a broad group.
     getent group gnode               &>/dev/null || groupadd --system gnode
+    if ! id -u gnode &>/dev/null; then
+        useradd --system --gid gnode --no-create-home \
+                --home-dir "${INSTALL_ROOT}" \
+                --shell /usr/sbin/nologin gnode 2>/dev/null || \
+            log_warning "Could not create gnode user early — Phase 7 will retry"
+    fi
     getent group geodineum           &>/dev/null || groupadd --system geodineum
     getent group geodineum-creds     &>/dev/null || groupadd --system geodineum-creds
     getent group geodineum-dash      &>/dev/null || groupadd --system geodineum-dash
@@ -584,7 +590,7 @@ phase_deploy_user() {
     getent group geodineum-comms     &>/dev/null || groupadd --system geodineum-comms
     if ! getent passwd geodineum-comms &>/dev/null; then
         useradd --system --gid geodineum-comms --no-create-home \
-                --home-dir /opt/geodineum/Geodineum-COMMS \
+                --home-dir "${INSTALL_ROOT}/Geodineum-COMMS" \
                 --shell /usr/sbin/nologin geodineum-comms 2>/dev/null || \
             log_warning "Could not create geodineum-comms user — COMMS will fall back to manual setup"
     fi
@@ -641,24 +647,45 @@ EOF_DEPLOY_ENV
     chown root:geodineum-bootstrap /etc/geodineum/deploy.env
     log_detail "Persisted deploy identity to /etc/geodineum/deploy.env (root:geodineum-bootstrap 0640)"
 
-    # --- SSH deploy key setup ---
+    # --- SSH deploy key setup & GitHub clone protocol ---
+    # Public Geodineum repos clone over HTTPS with zero key setup. An SSH deploy
+    # key is only needed for private forks/extensions or SSH-based auto-deploy.
     local ssh_dir="${DEPLOY_HOME}/.ssh"
     local deploy_key="${ssh_dir}/id_ed25519_geodeploy"
+    local ssh_config="${ssh_dir}/config"
+    local want_ssh_setup=false
 
-    if [[ -f "$deploy_key" ]]; then
+    if [[ -n "${GITHUB_TOKEN:-}" ]] && [[ "$GIT_PROTOCOL" != "ssh" ]]; then
+        log_info "GEODINEUM_GITHUB_TOKEN is set — skipping SSH deploy key prompt"
+    elif [[ "$GIT_PROTOCOL" == "https" ]]; then
+        log_info "GEODINEUM_GIT_PROTOCOL=https — skipping SSH deploy key prompt"
+    elif [[ -f "$deploy_key" ]]; then
         log_success "Deploy key exists: ${deploy_key}"
+        want_ssh_setup=true
+    elif [[ "$YES_MODE" == "true" ]] && [[ "$GIT_PROTOCOL" != "ssh" ]]; then
+        log_info "Non-interactive mode (--yes) with no deploy key — using HTTPS for public repos"
+    elif [[ "$GIT_PROTOCOL" == "ssh" ]] && [[ "$YES_MODE" == "true" ]]; then
+        log_warning "GEODINEUM_GIT_PROTOCOL=ssh set but ${deploy_key} not found (will check user's default SSH key)"
     else
         echo ""
-        echo -e "  ${BOLD}SSH Deploy Key${NC}"
-        echo -e "  A read-only SSH key is needed for pulling repos from GitHub."
-        echo -e "  This key will ONLY be used for auto-deploy (pull-only access)."
+        echo -e "  ${BOLD}GitHub Clone Authentication (Optional SSH Deploy Key)${NC}"
+        echo -e "  Public Geodineum repos clone over HTTPS with no SSH key required."
+        echo -e "  Only generate a read-only SSH deploy key if you are pulling private"
+        echo -e "  repos or enabling SSH-based auto-deploy."
         echo ""
 
-        local key_choice
-        read -p "  Generate a new deploy key? [Y/n]: " -n 1 key_choice
-        echo ""
+        local key_choice="N"
+        if [[ "$GIT_PROTOCOL" == "ssh" ]]; then
+            read -r -p "  Generate a new SSH deploy key? [Y/n]: " -n 1 key_choice
+            echo ""
+            key_choice="${key_choice:-Y}"
+        else
+            read -r -p "  Configure an SSH deploy key for private repos / auto-deploy? [y/N]: " -n 1 key_choice
+            echo ""
+            key_choice="${key_choice:-N}"
+        fi
 
-        if [[ "${key_choice:-Y}" =~ ^[Yy]$ ]] || [[ -z "$key_choice" ]]; then
+        if [[ "$key_choice" =~ ^[Yy]$ ]]; then
             mkdir -p "$ssh_dir"
             chown "$DEPLOY_USER:$DEPLOY_USER" "$ssh_dir"
             chmod 700 "$ssh_dir"
@@ -674,36 +701,23 @@ EOF_DEPLOY_ENV
             echo ""
 
             if [[ "$YES_MODE" != "true" ]]; then
-                read -p "  Press Enter after adding the key to GitHub..." _
+                read -r -p "  Press Enter after adding the key to GitHub..." _
             fi
+            want_ssh_setup=true
         else
-            echo ""
-            echo -e "  ${BOLD}Paste your SSH public key (one line):${NC}"
-            local user_pubkey
-            read -r user_pubkey
-
-            if [[ -n "$user_pubkey" ]]; then
-                mkdir -p "$ssh_dir"
-                echo "$user_pubkey" > "${deploy_key}.pub"
-                chown "$DEPLOY_USER:$DEPLOY_USER" "$ssh_dir" "${deploy_key}.pub"
-                chmod 700 "$ssh_dir"
-                chmod 644 "${deploy_key}.pub"
-                log_success "Public key saved"
-                log_warning "Private key must be placed at ${deploy_key} (600 permissions)"
-
-                if [[ "$YES_MODE" != "true" ]]; then
-                    read -p "  Press Enter after placing the private key..." _
-                fi
-            fi
+            log_info "Skipping SSH deploy key — public repos will clone over HTTPS"
         fi
     fi
 
-    ensure_ssh_agent_loaded "$deploy_key" "$DEPLOY_USER"
+    if [[ "$want_ssh_setup" == "true" ]] && [[ -f "$deploy_key" ]]; then
+        ensure_ssh_agent_loaded "$deploy_key" "$DEPLOY_USER"
 
-    # --- SSH config for github-deploy host alias ---
-    local ssh_config="${ssh_dir}/config"
-    if ! grep -q "Host github-deploy" "$ssh_config" 2>/dev/null; then
-        cat >> "$ssh_config" << SSHEOF
+        # --- SSH config for github-deploy host alias ---
+        if ! grep -q "Host github-deploy" "$ssh_config" 2>/dev/null; then
+            mkdir -p "$ssh_dir"
+            chown "$DEPLOY_USER:$DEPLOY_USER" "$ssh_dir"
+            chmod 700 "$ssh_dir"
+            cat >> "$ssh_config" << SSHEOF
 
 # Geodeploy: read-only pull access for auto-deploy
 Host github-deploy
@@ -712,36 +726,43 @@ Host github-deploy
   IdentityFile ${deploy_key}
   IdentitiesOnly yes
 SSHEOF
-        chown "$DEPLOY_USER:$DEPLOY_USER" "$ssh_config"
-        chmod 600 "$ssh_config"
-        log_success "SSH config: github-deploy host alias added"
-    else
-        log_success "SSH config: github-deploy alias already configured"
+            chown "$DEPLOY_USER:$DEPLOY_USER" "$ssh_config"
+            chmod 600 "$ssh_config"
+            log_success "SSH config: github-deploy host alias added"
+        else
+            log_success "SSH config: github-deploy alias already configured"
+        fi
     fi
 
     # --- Resolve GitHub clone protocol ---
     log_info "Resolving GitHub clone protocol..."
-    if [[ "$GIT_PROTOCOL" == "ssh" ]] && [[ -f "${deploy_key}" ]]; then
-        log_success "SSH (GEODINEUM_GIT_PROTOCOL=ssh + deploy key present)"
-        GITHUB_CLONE_PREFIX="git@github-deploy:"
-        GITHUB_CLONE_SUFFIX=".git"
-    elif [[ "$GIT_PROTOCOL" == "https" ]] && [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    if [[ "$GIT_PROTOCOL" == "https" ]] && [[ -n "${GITHUB_TOKEN:-}" ]]; then
         log_success "HTTPS+PAT (GEODINEUM_GIT_PROTOCOL=https + token set)"
         GITHUB_CLONE_PREFIX="https://x-access-token:${GITHUB_TOKEN}@github.com/"
+        GITHUB_CLONE_SUFFIX=".git"
+    elif [[ "$GIT_PROTOCOL" == "https" ]]; then
+        log_success "HTTPS (GEODINEUM_GIT_PROTOCOL=https)"
+        GITHUB_CLONE_PREFIX="https://github.com/"
+        GITHUB_CLONE_SUFFIX=".git"
+    elif [[ -n "${GITHUB_TOKEN:-}" ]] && [[ "$GIT_PROTOCOL" != "ssh" ]]; then
+        log_success "HTTPS+PAT (GEODINEUM_GITHUB_TOKEN set)"
+        GITHUB_CLONE_PREFIX="https://x-access-token:${GITHUB_TOKEN}@github.com/"
+        GITHUB_CLONE_SUFFIX=".git"
+    elif [[ "$GIT_PROTOCOL" == "ssh" ]] && [[ -f "${deploy_key}" ]]; then
+        log_success "SSH (GEODINEUM_GIT_PROTOCOL=ssh + deploy key present)"
+        GITHUB_CLONE_PREFIX="git@github-deploy:"
         GITHUB_CLONE_SUFFIX=".git"
     elif [[ -f "${deploy_key}" ]] && grep -q "Host github-deploy" "$ssh_config" 2>/dev/null; then
         # Not probed with `ssh -T`: under su it gives false negatives.
         log_success "SSH via github-deploy (deploy key + alias present)"
         GITHUB_CLONE_PREFIX="git@github-deploy:"
         GITHUB_CLONE_SUFFIX=".git"
-    elif su - "$DEPLOY_USER" -c "ssh -T git@github.com -o StrictHostKeyChecking=accept-new 2>&1" | grep -qi "successfully authenticated"; then
+    elif [[ "$GIT_PROTOCOL" == "ssh" ]] && su - "$DEPLOY_USER" -c "ssh -T git@github.com -o StrictHostKeyChecking=accept-new 2>&1" | grep -qi "successfully authenticated"; then
         log_success "Deploy user's own SSH key authenticates to github.com — using that"
         GITHUB_CLONE_PREFIX="git@github.com:"
         GITHUB_CLONE_SUFFIX=".git"
     else
-        log_warning "No SSH path available — falling back to HTTPS"
-        log_info "To use SSH, generate a deploy key (see docs/GITHUB_AUTH.md)."
-        log_info "To use a PAT, set GEODINEUM_GITHUB_TOKEN before re-running."
+        log_success "HTTPS (https://github.com/ — public repos require no SSH key)"
         GITHUB_CLONE_PREFIX="https://github.com/"
         GITHUB_CLONE_SUFFIX=".git"
     fi
@@ -2310,13 +2331,27 @@ phase_valkey() {
                 return 1
             fi
 
-            # apt valkey-server, then apt valkey, then a source build; an installed redis-server is replaced.
+            # apt valkey-server, then apt valkey, then a source build; confirm before replacing an existing redis-server.
             if dpkg -l redis-server 2>/dev/null | grep -q "^ii"; then
-                log_info "redis-server detected — switching to Valkey (per operator preference)"
-                systemctl stop redis-server 2>/dev/null || true
-                systemctl disable redis-server 2>/dev/null || true
-                apt-get purge -y -qq redis-server redis-tools 2>/dev/null || true
-                rm -f /usr/local/bin/redis-cli  # only if it was a symlink we made
+                log_warning "Existing redis-server package detected on this host."
+                log_info "ValKey (valkey-server) conflicts with apt redis-server on Debian/Ubuntu."
+                local replace_redis="y"
+                if [[ "$YES_MODE" != "true" ]]; then
+                    read -r -p "  Stop and purge redis-server to install ValKey? [y/N]: " replace_redis
+                    replace_redis="${replace_redis:-n}"
+                else
+                    log_warning "--yes mode: replacing existing redis-server with ValKey"
+                fi
+                if [[ "${replace_redis,,}" == "y" || "${replace_redis,,}" == "yes" ]]; then
+                    systemctl stop redis-server 2>/dev/null || true
+                    systemctl disable redis-server 2>/dev/null || true
+                    apt-get purge -y -qq redis-server redis-tools 2>/dev/null || true
+                    rm -f /usr/local/bin/redis-cli  # only if it was a symlink we made
+                else
+                    log_error "Aborted ValKey install to preserve existing redis-server."
+                    log_info "Either remove redis-server manually or point Geodineum at an external ValKey host."
+                    return 1
+                fi
             fi
 
             local valkey_pkg=""
@@ -2827,21 +2862,27 @@ configure_valkey_replica() {
 preflight_github_auth() {
     local test_repo="geodineum/Geodineum"
     local test_url="${GITHUB_CLONE_PREFIX}${test_repo}${GITHUB_CLONE_SUFFIX}"
-    local check_user="${SUDO_USER:-$(whoami)}"
+    local display_prefix="$GITHUB_CLONE_PREFIX"
+    if [[ "$display_prefix" == *"x-access-token:"* ]]; then
+        display_prefix="https://x-access-token:***@github.com/"
+    fi
+    local check_user="${DEPLOY_USER:-${SUDO_USER:-$(whoami)}}"
+    local effective_proto="https"
+    [[ "$GITHUB_CLONE_PREFIX" == git@* ]] && effective_proto="ssh"
 
-    log_info "Verifying GitHub auth (clone protocol: ${GIT_PROTOCOL:-https}, repo: ${test_repo})"
+    log_info "Verifying GitHub auth (protocol: ${effective_proto}, repo: ${test_repo})"
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        log_dry "git ls-remote ${test_url} HEAD (as ${check_user})"
+        log_dry "git ls-remote ${display_prefix}${test_repo}${GITHUB_CLONE_SUFFIX} HEAD (as ${check_user})"
         return 0
     fi
 
-    if sudo_as_user "$check_user" git ls-remote --exit-code "$test_url" HEAD >/dev/null 2>&1; then
-        log_success "GitHub auth OK (${GIT_PROTOCOL:-https} as ${check_user})"
+    if sudo_as_user "$check_user" env GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code "$test_url" HEAD >/dev/null 2>&1; then
+        log_success "GitHub auth OK (${effective_proto} as ${check_user})"
         return 0
     fi
 
-    log_error "Cannot reach ${test_repo} via ${GITHUB_CLONE_PREFIX}"
+    log_error "Cannot reach ${test_repo} via ${display_prefix}"
     echo ""
     echo -e "  Check that this host reaches github.com. For private forks, use either:"
     echo ""
@@ -3390,10 +3431,13 @@ build_component() {
             if [[ -f "${install_dir}/composer.json" ]] && [[ "$HAS_COMPOSER" == "true" ]]; then
                 log_info "Installing gCore PHP dependencies..."
                 cd "$install_dir"
-                composer install --no-dev --optimize-autoloader --no-interaction 2>/dev/null || {
-                    log_warning "Composer install failed for gCore"
-                }
-                log_success "gCore dependencies installed"
+                local composer_out=""
+                if composer_out=$(composer install --no-dev --optimize-autoloader --no-interaction 2>&1); then
+                    log_success "gCore dependencies installed"
+                else
+                    log_warning "Composer install failed for gCore:"
+                    printf '%s\n' "$composer_out" | tail -n 10 | sed 's/^/    /'
+                fi
             fi
             ;;
 
@@ -3401,20 +3445,19 @@ build_component() {
             if [[ -f "${install_dir}/composer.json" ]] && [[ "$HAS_COMPOSER" == "true" ]]; then
                 log_info "Installing gNode-Client PHP dependencies..."
                 cd "$install_dir"
-                composer install --no-dev --optimize-autoloader --no-interaction 2>/dev/null || {
-                    log_warning "Composer install failed for gNode-Client"
-                }
-                log_success "gNode-Client dependencies installed"
+                local composer_out=""
+                if composer_out=$(composer install --no-dev --optimize-autoloader --no-interaction 2>&1); then
+                    log_success "gNode-Client dependencies installed"
+                else
+                    log_warning "Composer install failed for gNode-Client:"
+                    printf '%s\n' "$composer_out" | tail -n 10 | sed 's/^/    /'
+                fi
             fi
             ;;
 
         gtemplate-wp)
-            if [[ -f "${install_dir}/composer.json" ]] && [[ "$HAS_COMPOSER" == "true" ]]; then
-                log_info "Installing gTemplate PHP dependencies..."
-                cd "$install_dir"
-                composer install --no-dev --optimize-autoloader --no-interaction 2>/dev/null || true
-                log_success "gTemplate dependencies installed"
-            fi
+            # gTemplate loads gCore at runtime via WordPress mu-plugin rather than Packagist.
+            log_detail "gTemplate loads gCore via WordPress mu-plugin — skipping composer install"
             ;;
 
         geodineum-comms)
@@ -3451,16 +3494,8 @@ build_component() {
             chown -R gnode:gnode "${install_dir}/backups" "${install_dir}/logs" 2>/dev/null || true
             chmod 750 "${install_dir}/backups" "${install_dir}/backups/valkey" "${install_dir}/logs" 2>/dev/null || true
 
-            if [[ -d "${install_dir}/config/logrotate" ]]; then
-                for conf in "${install_dir}/config/logrotate"/*; do
-                    [[ -f "$conf" ]] || continue
-                    local conf_name
-                    conf_name=$(basename "$conf")
-                    cp "$conf" "/etc/logrotate.d/${conf_name}" 2>/dev/null && \
-                        log_success "Logrotate: ${conf_name}" || \
-                        log_warning "Could not install logrotate config: ${conf_name}"
-                done
-            fi
+            # Remove any duplicate filename written by earlier installer versions.
+            rm -f /etc/logrotate.d/logrotate-geodineum.conf 2>/dev/null || true
 
             cat > /etc/systemd/system/valkey-backup.service << BAKSVC
 [Unit]
@@ -3578,7 +3613,7 @@ phase_config() {
     # ── 3a. gnode user and geodineum group, before any install -d that chowns to them
     if ! id -u gnode &>/dev/null; then
         getent group gnode &>/dev/null || groupadd --system gnode
-        useradd --system --gid gnode --home-dir /opt/geodineum \
+        useradd --system --gid gnode --home-dir "${INSTALL_ROOT}" \
             --no-create-home --shell /usr/sbin/nologin gnode
         if ! id -u gnode &>/dev/null; then
             log_error "Failed to create gnode system user"
@@ -3675,13 +3710,13 @@ GEODINEUM_CREDENTIALS_DIR=${cfg_valkey_creds_path}
 GEODINEUM_COMPONENTS_DIR=/etc/geodineum/components
 GEODINEUM_SITES_DIR=/etc/geodineum/sites
 GEODINEUM_LOG_DIR=${GEODINEUM_LOG_DIR:-/var/log/geodineum}
-GNODE_DIR=${GNODE_DIR:-/opt/geodineum/gNode}
-GNODE_CLIENT_DIR=${GNODE_CLIENT_DIR:-/opt/geodineum/gNode-Client}
-GCORE_DIR=${GCORE_DIR:-/opt/geodineum/gCore}
-GCUBE_DIR=${GCUBE_DIR:-/opt/geodineum/gCube}
-GNODE_DAEMON_BIN=${GNODE_DAEMON_BIN:-/opt/geodineum/gNode/daemon/target/release/gnode-daemon}
-GNODE_FUNCTIONS_DIR=${GNODE_FUNCTIONS_DIR:-/opt/geodineum/gNode/daemon/functions}
-GNODE_SCRIPTS_DIR=${GNODE_SCRIPTS_DIR:-/opt/geodineum/gNode/scripts}
+GNODE_DIR=${GNODE_DIR:-${INSTALL_ROOT}/gNode}
+GNODE_CLIENT_DIR=${GNODE_CLIENT_DIR:-${INSTALL_ROOT}/gNode-Client}
+GCORE_DIR=${GCORE_DIR:-${INSTALL_ROOT}/gCore}
+GCUBE_DIR=${GCUBE_DIR:-${INSTALL_ROOT}/gCube}
+GNODE_DAEMON_BIN=${GNODE_DAEMON_BIN:-${INSTALL_ROOT}/gNode/daemon/target/release/gnode-daemon}
+GNODE_FUNCTIONS_DIR=${GNODE_FUNCTIONS_DIR:-${INSTALL_ROOT}/gNode/daemon/functions}
+GNODE_SCRIPTS_DIR=${GNODE_SCRIPTS_DIR:-${INSTALL_ROOT}/gNode/scripts}
 GNODE_TOPOLOGY_NAMESPACE=${GNODE_TOPOLOGY_NAMESPACE:-geodineum}
 GNODE_CONSTELLATIONS=${GNODE_CONSTELLATIONS:-${GNODE_TOPOLOGY_NAMESPACE:-geodineum}}
 GNODE_STREAM_PREFIX=${GNODE_STREAM_PREFIX:-gnode}
@@ -3706,13 +3741,13 @@ EOF
 
     # ── 8. Component-specific gcore.env ───────────────────────────────────
     if has_gcore "${resolved[@]}" && [[ ! -f /etc/geodineum/components/gCore/gcore.env ]]; then
-        cat > /etc/geodineum/components/gCore/gcore.env << 'GCEOF'
+        cat > /etc/geodineum/components/gCore/gcore.env << GCEOF
 # gCore Component Configuration
 # ==============================
 # PUBLIC (640) — loaded by gCore bootstrap.php via putenv()
 # NO SECRETS in this file.
 
-GCORE_BASE_PATH="/opt/geodineum/gCore"
+GCORE_BASE_PATH="${INSTALL_ROOT}/gCore"
 GCORE_LOG_PATH="/var/log/geodineum/gcore"
 GCORE_CACHE_PATH="/var/cache/geodineum/gcore"
 GCORE_DEBUG="false"
@@ -4141,7 +4176,7 @@ phase_services() {
             GNODE_NODE_ID="$(hostname -s 2>/dev/null || echo unknown-node)"
             log_info "Node ID defaulted to ${GNODE_NODE_ID} (short hostname)"
         fi
-        export GNODE_NODE_ID GNODE_CONSTELLATIONS
+        export GNODE_NODE_ID GNODE_CONSTELLATIONS INSTALL_ROOT GEODINEUM_ROOT="${INSTALL_ROOT}"
         if ! "$service_script"; then
             log_warning "Service installation had issues — see output above"
             rc=1
@@ -4168,6 +4203,9 @@ phase_services() {
 
         if [[ -f "${INSTALL_ROOT}/Geodineum-COMMS/config/geodineum-comms.service" ]]; then
             cp "${INSTALL_ROOT}/Geodineum-COMMS/config/geodineum-comms.service" "$comms_service"
+            if [[ "${INSTALL_ROOT}" != "/opt/geodineum" ]]; then
+                sed -i "s|/opt/geodineum|${INSTALL_ROOT}|g" "$comms_service"
+            fi
             systemctl daemon-reload 2>/dev/null
             systemctl enable geodineum-comms 2>/dev/null && \
                 log_success "geodineum-comms service enabled" || \
@@ -4859,7 +4897,7 @@ main() {
         [[ ! -d "$install_dir" ]] && was_new=true
 
         local result=0
-        _fetch_component_orig "$@" 2>/dev/null || result=$?
+        _fetch_component_orig "$@" || result=$?
 
         if [[ "$was_new" == "true" ]] && [[ -d "$install_dir" ]]; then
             INSTALLED_REPOS+=("$install_dir")
