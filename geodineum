@@ -1420,11 +1420,13 @@ cmd_constellation() {
             if [[ -n "$vp_script" ]]; then
                 "$vp_script" --disable
             else
-                local valkey_conf="${GEODINEUM_CONFIG_ROOT}/valkey/valkey-gnode.conf"
-                [[ ! -f "$valkey_conf" ]] && valkey_conf="/etc/valkey/valkey-gnode.conf"
-                if [[ -f "$valkey_conf" ]]; then
-                    sed -i 's/^bind .*/bind 127.0.0.1/' "$valkey_conf"
-                    systemctl restart valkey-gnode 2>/dev/null
+                local valkey_conf=""
+                for _vc in /etc/valkey/valkey.conf /etc/valkey/valkey-gnode.conf "${GEODINEUM_CONFIG_ROOT}/valkey/valkey-gnode.conf"; do
+                    [[ -f "$_vc" ]] && { valkey_conf="$_vc"; break; }
+                done
+                if [[ -n "$valkey_conf" ]]; then
+                    sed -i 's/^bind .*/bind 127.0.0.1 ::1/' "$valkey_conf"
+                    systemctl restart valkey-gnode 2>/dev/null || systemctl restart valkey-server 2>/dev/null || true
                     log_success "ValKey reverted to localhost-only"
                 fi
             fi
@@ -1434,10 +1436,20 @@ cmd_constellation() {
             if [[ -n "$vp_script" ]]; then
                 "$vp_script" --status
             else
+                local _vc=""
+                for _c in /etc/valkey/valkey.conf /etc/valkey/valkey-gnode.conf; do
+                    [[ -f "$_c" ]] && { _vc="$_c"; break; }
+                done
                 echo ""
-                echo "  ValKey bind: $(grep '^bind ' /etc/valkey/valkey-gnode.conf 2>/dev/null || echo 'unknown')"
-                echo "  Listening:   $(ss -tlnp 2>/dev/null | grep ":${VALKEY_PORT:-47445} " | awk '{print $4}' | tr '\n' ' ')"
-                echo "  WireGuard:   no mesh yet (the first  sudo geodineum node add  sets it up)"
+                echo "  ValKey bind: $([[ -n "$_vc" ]] && grep -m1 '^bind ' "$_vc" 2>/dev/null || echo '(no local ValKey — remote master)')"
+                echo "  Listening:   $(ss -tlnp 2>/dev/null | grep ":${VALKEY_PORT:-47445} " | awk '{print $4}' | tr '\n' ' ' || echo 'not running')"
+                if ip link show wg-geodineum >/dev/null 2>&1; then
+                    local _wgip
+                    _wgip="$(ip addr show wg-geodineum 2>/dev/null | awk '/inet /{print $2; exit}')"
+                    echo "  WireGuard:   UP (wg-geodineum, ${_wgip:-unknown})"
+                else
+                    echo "  WireGuard:   no mesh yet (the first  sudo geodineum node add  sets it up)"
+                fi
                 echo ""
             fi
             ;;
@@ -1490,7 +1502,7 @@ cmd_constellation() {
             systemctl restart valkey-gnode
 
             log_success "Local ValKey now replicates from ${master_ip}:${master_port} as ${master_user}"
-            log_info "Verify: valkey-cli -p $master_port --user gnode_daemon -a \"\$(cat /etc/geodineum/credentials/valkey_daemon.password)\" --no-auth-warning INFO replication"
+            log_info "Verify: sudo REDISCLI_AUTH=\"\$(cat /etc/geodineum/credentials/valkey.password)\" valkey-cli -p $master_port --no-auth-warning INFO replication"
             ;;
 
         leave-replica)

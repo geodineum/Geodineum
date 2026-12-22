@@ -372,6 +372,10 @@ apply_deploy_tier() {
             exit 1
             ;;
     esac
+    # Joined workers receive notifications from the master unless --with-comms was explicit.
+    if [[ "$COMMS_EXPLICIT" != "true" ]]; then
+        WITH_COMMS=false
+    fi
     if [[ -n "$MASTER_IP" ]]; then
         VALKEY_HOST="$MASTER_IP"
         VALKEY_PORT="${VALKEY_PORT:-47445}"
@@ -605,7 +609,7 @@ phase_deploy_user() {
 
     # geodineum-bootstrap grants bootstrap.env read only; add a member only for a real read need.
     local _hosts_sites=1
-    [[ "${DEPLOY_TIER:-}" == compute || "${DEPLOY_TIER:-}" == replica ]] && _hosts_sites=0
+    [[ "${DEPLOY_TIER:-}" == compute ]] && _hosts_sites=0
     (( _hosts_sites )) && usermod -aG geodineum-bootstrap www-data 2>/dev/null || true
     usermod -aG geodineum-bootstrap gnode    2>/dev/null || true
     if id geodineum-comms >/dev/null 2>&1; then
@@ -1072,8 +1076,9 @@ wizard_constellation_credentials() {
     fi
 }
 
-# Applies a `geodineum node add` bundle (file path or base64 line); non-zero if it is not one.
-wizard_apply_constellation_bundle() {
+# Read-only parse + validation of a `geodineum node add` bundle (safe under --dry-run and before confirmation).
+CONSTELLATION_WG_CONF_TEXT=""
+parse_constellation_bundle() {
     local b64="$1"
     [[ -f "$b64" ]] && b64="$(tr -d '[:space:]' < "$b64")"
     local decoded
@@ -1107,16 +1112,8 @@ wizard_apply_constellation_bundle() {
     [[ -n "$_b_master" && -z "${MASTER_IP:-}" ]] && MASTER_IP="$_b_master"
     [[ -n "$_b_tier" && -z "${DEPLOY_TIER:-}" ]] && DEPLOY_TIER="$_b_tier"
 
-    local wg_conf="/etc/wireguard/wg-geodineum.conf"
-    if ! command -v wg-quick >/dev/null 2>&1; then
-        log_info "Installing wireguard-tools for the constellation tunnel"
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null 2>&1 \
-            || { log_error "Could not install wireguard-tools"; return 1; }
-    fi
-    install -d -m 700 /etc/wireguard 2>/dev/null || true
-    printf '%s\n' "$decoded" \
-        | awk '/^---WIREGUARD---/{f=1;next} /^---VALKEY_DAEMON_PASSWORD---/{f=0} f' > "$wg_conf"
-    chmod 600 "$wg_conf" 2>/dev/null || true
+    CONSTELLATION_WG_CONF_TEXT="$(printf '%s\n' "$decoded" \
+        | awk '/^---WIREGUARD---/{f=1;next} /^---VALKEY_DAEMON_PASSWORD---/{f=0} f')"
     CONSTELLATION_DAEMON_PW="$(printf '%s\n' "$decoded" \
         | awk '/^---VALKEY_DAEMON_PASSWORD---/{f=1;next} /^---VALKEY_REPLICA_PASSWORD---/{f=0} f' | sed '/^[[:space:]]*$/d' | head -1)"
     # The replica section ends at the node-identity block, or at ===END=== when there is none.
@@ -1132,7 +1129,7 @@ wizard_apply_constellation_bundle() {
     if [[ -n "$CONSTELLATION_NODE_USER" ]] && [[ -n "$CONSTELLATION_NODE_PW" ]]; then
         # Never store the master's shared gnode_daemon password alongside a per-node identity.
         CONSTELLATION_DAEMON_PW=""
-        log_success "Bundle applied — WireGuard config + credentials captured (identity: ${CONSTELLATION_NODE_USER})."
+        log_success "Bundle parsed — WireGuard config + credentials captured (identity: ${CONSTELLATION_NODE_USER}, master: ${MASTER_IP:-10.66.0.1}, tier: ${DEPLOY_TIER:-unset})."
     elif [[ "${GEODINEUM_ALLOW_LEGACY_SHARED_DAEMON_PW:-false}" == "true" && -n "$CONSTELLATION_DAEMON_PW" ]]; then
         log_warning "Bundle lacks a per-node identity — allowing legacy shared gnode_daemon password due to GEODINEUM_ALLOW_LEGACY_SHARED_DAEMON_PW=true."
     else
@@ -1141,14 +1138,39 @@ wizard_apply_constellation_bundle() {
         log_info  "Re-enroll this node on the master with an updated 'geodineum node add' so a least-privilege gnode_node_<name> login is minted."
         return 1
     fi
+    return 0
+}
+
+# Materialize WireGuard config from a parsed bundle and bring up the constellation tunnel.
+apply_constellation_wireguard() {
+    [[ -n "${CONSTELLATION_WG_CONF_TEXT:-}" ]] || return 0
+    local wg_conf="/etc/wireguard/wg-geodineum.conf"
+    local master_ip="${MASTER_IP:-${VALKEY_HOST:-10.66.0.1}}"
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_dry "Write ${wg_conf}, enable wg-quick@wg-geodineum, and verify ping to ${master_ip}"
+        return 0
+    fi
+    if ! command -v wg-quick >/dev/null 2>&1; then
+        log_info "Installing wireguard-tools for the constellation tunnel"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools >/dev/null 2>&1 \
+            || { log_error "Could not install wireguard-tools"; return 1; }
+    fi
+    install -d -m 700 /etc/wireguard 2>/dev/null || true
+    printf '%s\n' "$CONSTELLATION_WG_CONF_TEXT" > "$wg_conf"
+    chmod 600 "$wg_conf" 2>/dev/null || true
     systemctl enable --now wg-quick@wg-geodineum 2>/dev/null || true
-    local master_ip="${VALKEY_HOST:-10.66.0.1}"
     if ping -c2 -W2 "$master_ip" >/dev/null 2>&1; then
         log_success "WireGuard tunnel up — master ${master_ip} reachable over the VPN"
     else
-        log_warning "Tunnel configured but ${master_ip} not yet reachable — check the endpoint you gave to 'expand'."
+        log_warning "Tunnel configured but ${master_ip} not yet reachable — check the endpoint you gave to 'geodineum node add'."
     fi
     return 0
+}
+
+# Applies a `geodineum node add` bundle (file path or base64 line); non-zero if it is not one.
+wizard_apply_constellation_bundle() {
+    parse_constellation_bundle "$1" || return $?
+    apply_constellation_wireguard || return $?
 }
 
 # The name is the hash tag on every topology key, so an existing host keeps its name.
@@ -2455,11 +2477,8 @@ phase_valkey() {
             ;;
     esac
 
-    if [[ "$VALKEY_REPLICA" == "true" ]]; then
-        configure_valkey_replica
-    fi
-
-    # ACL users are provisioned on the master only: a replica receives them by replication.
+    # Replica configuration runs after Phase 7 (once gNode is fetched and valkey_replica.password is written).
+    # ACL users are provisioned on the master only (note: ValKey does not replicate ACL users).
     if [[ "$VALKEY_RUNNING" == "true" ]] && [[ "$VALKEY_REPLICA" != "true" ]]; then
         provision_daemon_acl
     fi
@@ -2802,7 +2821,7 @@ provision_dashboard_acl() {
 }
 
 configure_valkey_replica() {
-    log_step "Phase 4b/10: ValKey Replica Configuration"
+    log_step "Phase 7b/10: ValKey Replica Configuration"
 
     local replica_script="${INSTALL_ROOT}/gNode/scripts/setup-valkey-replica.sh"
     if [[ ! -x "$replica_script" ]]; then
@@ -2811,9 +2830,9 @@ configure_valkey_replica() {
         return
     fi
 
-    local master_ip="${CONSTELLATION_MASTER_IP:-10.66.0.1}"
-    local master_port="${CONSTELLATION_MASTER_PORT:-47445}"
-    local master_pass_file="${CONSTELLATION_MASTER_PASSWORD_FILE:-/etc/geodineum/credentials/valkey_constellation.password}"
+    local master_ip="${MASTER_IP:-${CONSTELLATION_MASTER_IP:-${VALKEY_HOST:-10.66.0.1}}}"
+    local master_port="${CONSTELLATION_MASTER_PORT:-${VALKEY_PORT:-47445}}"
+    local master_pass_file="${CONSTELLATION_MASTER_PASSWORD_FILE:-/etc/geodineum/credentials/valkey_replica.password}"
 
     if [[ "$YES_MODE" != "true" ]]; then
         echo ""
@@ -2822,37 +2841,49 @@ configure_valkey_replica() {
         master_ip="${input:-$master_ip}"
         read -p "    Master port [${master_port}]: " input
         master_port="${input:-$master_port}"
-        read -p "    Master password file [${master_pass_file}]: " input
+        read -p "    Master replica password file [${master_pass_file}]: " input
         master_pass_file="${input:-$master_pass_file}"
     fi
 
     if [[ ! -f "$master_pass_file" ]]; then
-        log_warning "Master password file not found: $master_pass_file"
-        log_info "Get it from the master with: sudo cat /etc/geodineum/credentials/valkey_daemon.password"
-        log_info "Then save it to $master_pass_file (chmod 600 root:gnode) and re-run replica setup"
+        log_warning "Master replica password file not found: $master_pass_file"
+        log_info "Get it from the master with: sudo cat /etc/geodineum/credentials/valkey_replica.password"
+        log_info "Then save it to $master_pass_file (chmod 640 gnode:geodineum-creds) and re-run replica setup"
         return
     fi
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        log_dry "$replica_script --master $master_ip --master-port $master_port --master-password-file $master_pass_file"
+        log_dry "$replica_script --master $master_ip --master-port $master_port --master-user gnode_replica --master-password-file $master_pass_file"
         return
     fi
 
     "$replica_script" \
         --master "$master_ip" \
         --master-port "$master_port" \
+        --master-user gnode_replica \
         --master-password-file "$master_pass_file" || {
         log_warning "Replica config failed — see output above"
         return
     }
+
+    # Order local ValKey replica after WireGuard so master_ip is reachable on boot.
+    if [[ -f /etc/wireguard/wg-geodineum.conf ]]; then
+        mkdir -p /etc/systemd/system/valkey-gnode.service.d
+        cat > /etc/systemd/system/valkey-gnode.service.d/wg-ordering.conf <<'WGDROPEOF'
+[Unit]
+After=wg-quick@wg-geodineum.service
+Wants=wg-quick@wg-geodineum.service
+WGDROPEOF
+        chmod 644 /etc/systemd/system/valkey-gnode.service.d/wg-ordering.conf
+        systemctl daemon-reload 2>/dev/null || true
+    fi
 
     log_info "Restarting valkey-gnode to apply replica config..."
     systemctl restart valkey-gnode 2>/dev/null || \
         log_warning "Could not restart valkey-gnode — restart manually: sudo systemctl restart valkey-gnode"
 
     log_success "Local ValKey configured as replica of ${master_ip}:${master_port}"
-    log_info "Lua functions auto-loaded on every restart via systemd ExecStartPost"
-    log_info "Verify replication: REDISCLI_AUTH=... valkey-cli -p ${master_port} INFO replication"
+    log_info "Verify replication: sudo REDISCLI_AUTH=\"\$(cat /etc/geodineum/credentials/valkey.password)\" valkey-cli -p ${master_port} INFO replication"
 }
 
 # =============================================================================
@@ -2926,12 +2957,14 @@ phase_fetch() {
     # Later phases run geodeploy and the CLI from the installed copy, not from this clone.
     install_self_to_opt
 
-    if [[ "${GEODINEUM_SKIP_CMS:-false}" != "true" ]]; then
+    if needs_daemon "${resolved[@]}" && [[ "${GEODINEUM_SKIP_CMS:-false}" != "true" ]]; then
         fetch_extension "gnode-cms" "geodineum/gNode-CMS" || {
             log_warning "Failed to clone gNode-CMS — daemon will build WITHOUT CMS handlers"
             log_info "Sites/services depending on CMS commands won't work until CMS is cloned + signed"
             log_info "Retry: GEODINEUM_SKIP_CMS=false ./install.sh"
         }
+    elif ! needs_daemon "${resolved[@]}"; then
+        log_info "No gNode daemon in this profile — skipping gNode-CMS clone"
     else
         log_info "GEODINEUM_SKIP_CMS=true — skipping gNode-CMS clone (lean build)"
     fi
@@ -3497,7 +3530,10 @@ build_component() {
             # Remove any duplicate filename written by earlier installer versions.
             rm -f /etc/logrotate.d/logrotate-geodineum.conf 2>/dev/null || true
 
-            cat > /etc/systemd/system/valkey-backup.service << BAKSVC
+            if [[ "$SKIP_LOCAL_VALKEY" == "true" ]]; then
+                log_info "Remote ValKey worker — skipping local valkey-backup.timer (master backs up ValKey)"
+            else
+                cat > /etc/systemd/system/valkey-backup.service << BAKSVC
 [Unit]
 Description=ValKey RDB Backup for Geodineum
 After=valkey-gnode.service
@@ -3529,7 +3565,7 @@ StandardOutput=journal
 StandardError=journal
 BAKSVC
 
-            cat > /etc/systemd/system/valkey-backup.timer << BAKTMR
+                cat > /etc/systemd/system/valkey-backup.timer << BAKTMR
 [Unit]
 Description=Daily ValKey Backup Timer
 
@@ -3542,11 +3578,12 @@ RandomizedDelaySec=300
 WantedBy=timers.target
 BAKTMR
 
-            systemctl daemon-reload 2>/dev/null
-            systemctl enable valkey-backup.timer 2>/dev/null && \
-                log_success "ValKey backup timer: daily at 02:00" || \
-                log_warning "Could not enable backup timer"
-            systemctl start valkey-backup.timer 2>/dev/null || true
+                systemctl daemon-reload 2>/dev/null
+                systemctl enable valkey-backup.timer 2>/dev/null && \
+                    log_success "ValKey backup timer: daily at 02:00" || \
+                    log_warning "Could not enable backup timer"
+                systemctl start valkey-backup.timer 2>/dev/null || true
+            fi
 
             _bak_lr_conf="${install_dir}/config/logrotate/logrotate-geodineum.conf"
             if [[ -f "$_bak_lr_conf" ]]; then
@@ -3666,7 +3703,7 @@ phase_config() {
         chmod 0640 /etc/geodineum/credentials/valkey_daemon.password
         log_success "Wrote master daemon credential (from join wizard)"
     fi
-    if [[ -n "${CONSTELLATION_REPLICA_PW:-}" ]]; then
+    if [[ -n "${CONSTELLATION_REPLICA_PW:-}" ]] && [[ "$VALKEY_REPLICA" == "true" ]]; then
         printf '%s' "$CONSTELLATION_REPLICA_PW" > /etc/geodineum/credentials/valkey_replica.password
         chown gnode:geodineum-creds /etc/geodineum/credentials/valkey_replica.password 2>/dev/null || true
         chmod 0640 /etc/geodineum/credentials/valkey_replica.password
@@ -3702,7 +3739,9 @@ phase_config() {
         log_error "Constellation name '${GNODE_TOPOLOGY_NAMESPACE}' is invalid: lowercase letter first, then a-z, 0-9, _ (2-32 characters)"
         exit 1
     fi
-    if [[ -r "${cfg_valkey_creds_path}/valkey.password" ]]; then
+    if [[ "$SKIP_LOCAL_VALKEY" == "true" || "$VALKEY_REPLICA" == "true" ]]; then
+        log_info "Joined constellation node (remote master ValKey) — tier population already done on the master; skipping"
+    elif [[ -r "${cfg_valkey_creds_path}/valkey.password" ]]; then
         load_bootstrap_disk_tier
         if populate_valkey_tier <<EOF
 GEODINEUM_CONFIG_ROOT=/etc/geodineum
@@ -3732,8 +3771,6 @@ EOF
         else
             log_warning "ValKey tier population failed — re-run install.sh after ACL setup completes"
         fi
-    elif [[ "$SKIP_LOCAL_VALKEY" == "true" ]]; then
-        log_info "Worker node (remote ValKey) — tier population already done on the master; skipping"
     else
         log_warning "Admin ValKey password not yet readable at ${cfg_valkey_creds_path}/valkey.password"
         log_warning "Skipping ValKey tier population — re-run install.sh after credentials are in place"
@@ -4028,13 +4065,9 @@ phase_services() {
     if [[ "$DRY_RUN" == "true" ]]; then
         if needs_daemon "${resolved[@]}"; then
             log_dry "Install gnode-daemon systemd service"
-            log_dry "Set file permissions (gnode:gnode 750/640)"
         fi
-        return
-    fi
-
-    if ! needs_daemon "${resolved[@]}"; then
-        log_info "No daemon in this profile — skipping service setup"
+        log_dry "Set component & credential permissions (narrow-group model)"
+        [[ "$HAS_APACHE" == "true" ]] && log_dry "Harden Apache & configure PHP-FPM pool"
         return
     fi
 
@@ -4165,54 +4198,58 @@ phase_services() {
         log_success "Credential ownership set (<runtime_user>:<runtime_user> 600)"
     fi
 
-    # On a fresh install the gNode tree did not exist yet when Phase 4 tried this.
-    ensure_daemon_credential_symlink
+    if needs_daemon "${resolved[@]}"; then
+        # On a fresh install the gNode tree did not exist yet when Phase 4 tried this.
+        ensure_daemon_credential_symlink
 
-    local service_script="${GNODE_SCRIPTS}/install-gnode-service.sh"
-    if [[ -x "$service_script" ]]; then
-        log_info "Installing gNode systemd service..."
-        # The node id must be unique and survive role changes, so it is never a role like "master".
-        if [[ -z "$GNODE_NODE_ID" ]]; then
-            GNODE_NODE_ID="$(hostname -s 2>/dev/null || echo unknown-node)"
-            log_info "Node ID defaulted to ${GNODE_NODE_ID} (short hostname)"
-        fi
-        export GNODE_NODE_ID GNODE_CONSTELLATIONS INSTALL_ROOT GEODINEUM_ROOT="${INSTALL_ROOT}"
-        if ! "$service_script"; then
-            log_warning "Service installation had issues — see output above"
+        local service_script="${GNODE_SCRIPTS}/install-gnode-service.sh"
+        if [[ -x "$service_script" ]]; then
+            log_info "Installing gNode systemd service..."
+            # The node id must be unique and survive role changes, so it is never a role like "master".
+            if [[ -z "$GNODE_NODE_ID" ]]; then
+                GNODE_NODE_ID="$(hostname -s 2>/dev/null || echo unknown-node)"
+                log_info "Node ID defaulted to ${GNODE_NODE_ID} (short hostname)"
+            fi
+            export GNODE_NODE_ID GNODE_CONSTELLATIONS INSTALL_ROOT GEODINEUM_ROOT="${INSTALL_ROOT}"
+            if ! "$service_script"; then
+                log_warning "Service installation had issues — see output above"
+                rc=1
+            fi
+        else
+            log_warning "install-gnode-service.sh not found — systemd service not installed"
+            log_info "Start daemon manually: ${INSTALL_ROOT}/gNode/daemon/target/release/gnode-daemon"
             rc=1
         fi
-    else
-        log_warning "install-gnode-service.sh not found — systemd service not installed"
-        log_info "Start daemon manually: ${INSTALL_ROOT}/gNode/daemon/target/release/gnode-daemon"
-        rc=1
-    fi
 
-    if [[ -x "${INSTALL_ROOT}/Geodineum-COMMS/target/release/geodineum-comms" ]]; then
-        local comms_service="/etc/systemd/system/geodineum-comms.service"
+        if [[ -x "${INSTALL_ROOT}/Geodineum-COMMS/target/release/geodineum-comms" ]]; then
+            local comms_service="/etc/systemd/system/geodineum-comms.service"
 
-        # The daemon writes /var/lib/geodineum-comms; it only reads its root-owned env files.
-        mkdir -p /var/lib/geodineum-comms 2>/dev/null || true
-        chown -R geodineum-comms:geodineum-comms /var/lib/geodineum-comms 2>/dev/null || true
-        chmod 0750 /var/lib/geodineum-comms 2>/dev/null || true
-        if [[ -d /etc/geodineum/components/geodineum-comms ]]; then
-            chown root:geodineum-comms /etc/geodineum/components/geodineum-comms 2>/dev/null || true
-            chmod 0750 /etc/geodineum/components/geodineum-comms 2>/dev/null || true
-            find /etc/geodineum/components/geodineum-comms -type f \
-                 -exec chown root:geodineum-comms {} \; -exec chmod 0640 {} \; 2>/dev/null || true
-        fi
-
-        if [[ -f "${INSTALL_ROOT}/Geodineum-COMMS/config/geodineum-comms.service" ]]; then
-            cp "${INSTALL_ROOT}/Geodineum-COMMS/config/geodineum-comms.service" "$comms_service"
-            if [[ "${INSTALL_ROOT}" != "/opt/geodineum" ]]; then
-                sed -i "s|/opt/geodineum|${INSTALL_ROOT}|g" "$comms_service"
+            # The daemon writes /var/lib/geodineum-comms; it only reads its root-owned env files.
+            mkdir -p /var/lib/geodineum-comms 2>/dev/null || true
+            chown -R geodineum-comms:geodineum-comms /var/lib/geodineum-comms 2>/dev/null || true
+            chmod 0750 /var/lib/geodineum-comms 2>/dev/null || true
+            if [[ -d /etc/geodineum/components/geodineum-comms ]]; then
+                chown root:geodineum-comms /etc/geodineum/components/geodineum-comms 2>/dev/null || true
+                chmod 0750 /etc/geodineum/components/geodineum-comms 2>/dev/null || true
+                find /etc/geodineum/components/geodineum-comms -type f \
+                     -exec chown root:geodineum-comms {} \; -exec chmod 0640 {} \; 2>/dev/null || true
             fi
-            systemctl daemon-reload 2>/dev/null
-            systemctl enable geodineum-comms 2>/dev/null && \
-                log_success "geodineum-comms service enabled" || \
-                log_warning "Could not enable geodineum-comms service"
-        else
-            log_info "COMMS service file not found — install manually"
+
+            if [[ -f "${INSTALL_ROOT}/Geodineum-COMMS/config/geodineum-comms.service" ]]; then
+                cp "${INSTALL_ROOT}/Geodineum-COMMS/config/geodineum-comms.service" "$comms_service"
+                if [[ "${INSTALL_ROOT}" != "/opt/geodineum" ]]; then
+                    sed -i "s|/opt/geodineum|${INSTALL_ROOT}|g" "$comms_service"
+                fi
+                systemctl daemon-reload 2>/dev/null
+                systemctl enable geodineum-comms 2>/dev/null && \
+                    log_success "geodineum-comms service enabled" || \
+                    log_warning "Could not enable geodineum-comms service"
+            else
+                log_info "COMMS service file not found — install manually"
+            fi
         fi
+    else
+        log_info "No gNode daemon in this profile — skipping daemon service units (web/permissions still applied)"
     fi
 
     if [[ "$HAS_APACHE" == "true" ]] && [[ "$DRY_RUN" != "true" ]]; then
@@ -4239,8 +4276,8 @@ phase_functions() {
     fi
 
     # Before the dry-run branch, so a dry run reports what a real run would do.
-    if [[ "$SKIP_LOCAL_VALKEY" == "true" ]]; then
-        log_info "Remote ValKey (constellation worker) — function libraries are managed on the master"
+    if [[ "$SKIP_LOCAL_VALKEY" == "true" || "$VALKEY_REPLICA" == "true" ]]; then
+        log_info "Joined constellation node (remote master ValKey) — function libraries are managed on the master"
         return
     fi
 
@@ -4340,17 +4377,29 @@ phase_verify() {
     fi
 
     # PING live rather than trust VALKEY_RUNNING from Phase 4.
-    if needs_daemon "${resolved[@]}"; then
-        # Workers have no admin password and a remote ValKey: use the daemon credential and VALKEY_HOST.
-        local pwfile_v="${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}/valkey.password"
-        local vk_user_v=""
-        if [[ ! -r "$pwfile_v" ]]; then
-            pwfile_v="${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}/valkey_daemon.password"
+    if needs_daemon "${resolved[@]}" || [[ "$SKIP_LOCAL_VALKEY" == "true" ]]; then
+        local creds_v="${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}"
+        local id_file_v="/etc/geodineum/components/gnode-daemon/node-identity.env"
+        local pwfile_v="" vk_user_v=""
+        if [[ "$SKIP_LOCAL_VALKEY" == "true" || "$VALKEY_REPLICA" == "true" ]] && [[ -r "${creds_v}/valkey_node.password" && -r "$id_file_v" ]]; then
+            vk_user_v="$(sed -n 's/^VALKEY_NODE_USER=["'\'']\{0,1\}\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$id_file_v" 2>/dev/null | head -n 1)"
+            [[ -n "$vk_user_v" ]] && pwfile_v="${creds_v}/valkey_node.password"
+        fi
+        if [[ -z "$pwfile_v" && "$SKIP_LOCAL_VALKEY" != "true" && "$VALKEY_REPLICA" != "true" && -r "${creds_v}/valkey.password" ]]; then
+            pwfile_v="${creds_v}/valkey.password"
+            vk_user_v=""
+        fi
+        if [[ -z "$pwfile_v" && -r "${creds_v}/valkey_node.password" && -r "$id_file_v" ]]; then
+            vk_user_v="$(sed -n 's/^VALKEY_NODE_USER=["'\'']\{0,1\}\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$id_file_v" 2>/dev/null | head -n 1)"
+            [[ -n "$vk_user_v" ]] && pwfile_v="${creds_v}/valkey_node.password"
+        fi
+        if [[ -z "$pwfile_v" && -r "${creds_v}/valkey_daemon.password" ]]; then
+            pwfile_v="${creds_v}/valkey_daemon.password"
             vk_user_v="gnode_daemon"
         fi
         local valkey_host_v="${VALKEY_HOST:-127.0.0.1}"
         local valkey_port_v="${VALKEY_PORT:-47445}"
-        if [[ -r "$pwfile_v" ]] \
+        if [[ -n "$pwfile_v" && -r "$pwfile_v" ]] \
            && REDISCLI_AUTH="$(cat "$pwfile_v")" valkey-cli -h "$valkey_host_v" -p "$valkey_port_v" \
                 ${vk_user_v:+--user "$vk_user_v"} PING 2>/dev/null \
               | grep -q '^PONG$'; then
@@ -4713,21 +4762,24 @@ main() {
         fi
     }
 
-    run_phase "Deploy User" phase_deploy_user true
-    run_phase "Detection" phase_detection true
-
-    # The bundle from `geodineum node add` carries tunnel, credentials, constellations, node id and master.
+    # Parse --join bundle (read-only) BEFORE Phase 0 so DEPLOY_TIER, MASTER_IP, and GNODE_NODE_ID
+    # are known early, and NEVER mutate WireGuard or shred the bundle during --dry-run or before confirmation.
+    local _env_valkey_host_saved="${VALKEY_HOST:-}"
     if [[ -n "$JOIN_BUNDLE" ]]; then
         [[ -r "$JOIN_BUNDLE" ]] || { log_error "--join: cannot read ${JOIN_BUNDLE}"; exit 1; }
-        wizard_apply_constellation_bundle "$JOIN_BUNDLE" || { log_error "--join: could not apply ${JOIN_BUNDLE} (see above)"; exit 1; }
+        parse_constellation_bundle "$JOIN_BUNDLE" || { log_error "--join: could not parse ${JOIN_BUNDLE} (see above)"; exit 1; }
         if [[ -z "$DEPLOY_TIER" ]]; then
             [[ "$YES_MODE" == "true" ]] && { log_error "--join --yes needs a tier: pass --deploy-tier, or --tier to 'geodineum node add'"; exit 1; }
             read -r -p "  Tier for this node [web/full/compute/replica, default: compute]: " DEPLOY_TIER
             DEPLOY_TIER="${DEPLOY_TIER:-compute}"
         fi
-        shred -u "$JOIN_BUNDLE" 2>/dev/null || rm -f "$JOIN_BUNDLE"
-        log_info "Bundle applied and removed from this node"
     fi
+
+    run_phase "Deploy User" phase_deploy_user true
+    run_phase "Detection" phase_detection true
+
+    # Restore explicit VALKEY_HOST env var if Phase 1 loaded a stale local bootstrap.env.
+    [[ -n "$_env_valkey_host_saved" && -z "${MASTER_IP:-}" ]] && VALKEY_HOST="$_env_valkey_host_saved"
 
     # Sets PROFILE from --deploy-tier, which skips the selection wizard.
     apply_deploy_tier
@@ -4905,6 +4957,9 @@ main() {
         return $result
     }
 
+    if [[ -n "${CONSTELLATION_WG_CONF_TEXT:-}" ]]; then
+        apply_constellation_wireguard || { rollback; exit 1; }
+    fi
     if ! run_phase "Prerequisites" phase_prerequisites true "${resolved[@]}"; then
         rollback; exit 1
     fi
@@ -4918,11 +4973,20 @@ main() {
     if ! run_phase "Configuration" phase_config true "${resolved[@]}"; then
         rollback; exit 1
     fi
+    # Only shred the one-shot join bundle AFTER Phase 7 has persisted credentials to disk.
+    if [[ -n "${JOIN_BUNDLE:-}" && -f "$JOIN_BUNDLE" && "$DRY_RUN" != "true" ]]; then
+        shred -u "$JOIN_BUNDLE" 2>/dev/null || rm -f "$JOIN_BUNDLE"
+        log_info "Join bundle shredded after persisting credentials"
+    fi
+    # Configure ValKey replica AFTER gNode is fetched and valkey_replica.password is on disk.
+    if [[ "$VALKEY_REPLICA" == "true" ]]; then
+        run_phase "ValKey Replica" configure_valkey_replica false "${resolved[@]}"
+    fi
     run_phase "Services" phase_services false "${resolved[@]}"
     run_phase "Lua Functions" phase_functions false "${resolved[@]}"
 
     if printf '%s\n' "${resolved[@]}" | grep -q 'gcore'; then
-        if [[ "$DRY_RUN" != "true" ]]; then
+        if [[ "$DRY_RUN" != "true" && "$SKIP_LOCAL_VALKEY" != "true" && "$VALKEY_REPLICA" != "true" ]]; then
             local seed_script="${INSTALL_ROOT}/gCore/scripts/seed-manager-defaults.sh"
             if [[ -x "$seed_script" ]]; then
                 log_step "gCore Config Seed"

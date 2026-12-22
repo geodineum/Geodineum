@@ -184,10 +184,25 @@ class VK:
         raise VKError(f"unexpected reply {line[:20]!r}")
 
 
+def _resolve_valkey_auth(cred, node_identity_path="/etc/geodineum/components/gnode-daemon/node-identity.env"):
+    """Prefer per-node Bundle V2 identity (valkey_node.password + VALKEY_NODE_USER) on joined workers."""
+    node_id_env = env_file(node_identity_path)
+    node_user = node_id_env.get("VALKEY_NODE_USER", "").strip()
+    creds_dir = os.path.dirname(cred) or "/etc/geodineum/credentials"
+    node_cred = os.path.join(creds_dir, "valkey_node.password")
+    if os.path.basename(cred) == "valkey_node.password":
+        if not node_user:
+            raise OSError(f"VALKEY_NODE_USER missing in {node_identity_path}")
+        return node_user, open(cred).read().strip()
+    if not os.path.exists(cred) and node_user and os.path.exists(node_cred):
+        return node_user, open(node_cred).read().strip()
+    return "gnode_daemon", open(cred).read().strip()
+
+
 def connect(bootstrap, cred):
     env = env_file(bootstrap)
-    password = open(cred).read().strip()
-    return VK(env.get("VALKEY_HOST", "127.0.0.1"), env.get("VALKEY_PORT", "47445"), "gnode_daemon", password)
+    user, password = _resolve_valkey_auth(cred)
+    return VK(env.get("VALKEY_HOST", "127.0.0.1"), env.get("VALKEY_PORT", "47445"), user, password)
 
 
 def namespace():

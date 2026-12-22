@@ -175,7 +175,29 @@ _valkey_env_cli() {
     else
         return 2
     fi
-    REDISCLI_AUTH="$pass" valkey-cli -p "${VALKEY_PORT:-47445}" "${user_flag[@]}" --no-auth-warning "$@"
+    REDISCLI_AUTH="$pass" valkey-cli -h "${VALKEY_HOST:-127.0.0.1}" -p "${VALKEY_PORT:-47445}" "${user_flag[@]}" --no-auth-warning "$@"
+}
+
+_valkey_env_daemon_cred() {
+    local creds_dir="${GEODINEUM_CREDENTIALS_DIR:-/etc/geodineum/credentials}"
+    local id_file="${GEODINEUM_NODE_IDENTITY_FILE:-/etc/geodineum/components/gnode-daemon/node-identity.env}"
+    _ENV_DCRED=""
+    _ENV_DUSER=""
+    if [[ -r "${creds_dir}/valkey_node.password" && -r "$id_file" ]]; then
+        local u
+        u=$(sed -n 's/^VALKEY_NODE_USER=["'\'']\{0,1\}\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$id_file" 2>/dev/null | head -n 1)
+        if [[ -n "$u" ]]; then
+            _ENV_DCRED="${creds_dir}/valkey_node.password"
+            _ENV_DUSER="$u"
+            return 0
+        fi
+    fi
+    if [[ -r "${creds_dir}/valkey_daemon.password" ]]; then
+        _ENV_DCRED="${creds_dir}/valkey_daemon.password"
+        _ENV_DUSER="gnode_daemon"
+        return 0
+    fi
+    return 1
 }
 
 valkey_env_reachable() {
@@ -201,14 +223,18 @@ update_valkey_env() {
 reembed_dim20_and_broadcast() {
     local site_id="$1"
     local new_env="$2"
-    local dcred="${GEODINEUM_CREDENTIALS_DIR:-/etc/geodineum/credentials}/valkey_daemon.password"
+    local host="${VALKEY_HOST:-127.0.0.1}"
     local port="${VALKEY_PORT:-47445}"
+    local dcred="" duser=""
+    if _valkey_env_daemon_cred; then
+        dcred="$_ENV_DCRED"; duser="$_ENV_DUSER"
+    fi
 
     # Keep the entity's existing shape so only the environment changes.
     local profile="web"
-    if [[ -r "$dcred" ]] && command -v python3 >/dev/null 2>&1; then
+    if [[ -n "$dcred" && -r "$dcred" ]] && command -v python3 >/dev/null 2>&1; then
         local ns="${GNODE_TOPOLOGY_NAMESPACE:-geodineum}" entity_json detected
-        entity_json=$(REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -p "$port" --user gnode_daemon \
+        entity_json=$(REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -h "$host" -p "$port" --user "$duser" \
             HGET "{${ns}}:gnode:constellation:entities" "$site_id" 2>/dev/null)
         detected=$(printf '%s' "$entity_json" | (cd / && /usr/bin/python3 -I -c 'import sys,json
 try:
@@ -226,14 +252,14 @@ except Exception: print("")') 2>/dev/null)
     fi
 
     # The intent carries the environment too; left stale, the reconciler reports drift.
-    if [[ -r "$dcred" ]] && command -v python3 >/dev/null 2>&1; then
+    if [[ -n "$dcred" && -r "$dcred" ]] && command -v python3 >/dev/null 2>&1; then
         local ins="${GNODE_TOPOLOGY_NAMESPACE:-geodineum}" intent
-        intent=$(REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -p "$port" --user gnode_daemon \
+        intent=$(REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -h "$host" -p "$port" --user "$duser" \
             HGET "{${ins}}:gnode:registrations" "$site_id" 2>/dev/null)
         if [[ -n "$intent" ]]; then
             intent=$(printf '%s' "$intent" | (cd / && NEW_ENV="$new_env" /usr/bin/python3 -I -c 'import sys,json,os
 i=json.load(sys.stdin); i["environment"]=os.environ["NEW_ENV"]; print(json.dumps(i,separators=(",",":")))') 2>/dev/null) || intent=""
-            if [[ -n "$intent" ]] && REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -p "$port" --user gnode_daemon \
+            if [[ -n "$intent" ]] && REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -h "$host" -p "$port" --user "$duser" \
                     HSET "{${ins}}:gnode:registrations" "$site_id" "$intent" >/dev/null 2>&1; then
                 log_success "Registration intent: environment → ${new_env}"
             else
@@ -242,9 +268,9 @@ i=json.load(sys.stdin); i["environment"]=os.environ["NEW_ENV"]; print(json.dumps
         fi
     fi
 
-    if [[ -r "$dcred" ]]; then
+    if [[ -n "$dcred" && -r "$dcred" ]]; then
         local ts; ts=$(date +%s)
-        REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -p "$port" --user gnode_daemon \
+        REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -h "$host" -p "$port" --user "$duser" \
             XADD "{${GNODE_TOPOLOGY_NAMESPACE:-geodineum}}:gnode:broadcast:global" MAXLEN '~' 1000 '*' \
             type environment_changed \
             data "{\"type\":\"environment_changed\",\"site_id\":\"${site_id}\",\"new_environment\":\"${new_env}\",\"timestamp\":${ts}}" \
@@ -256,14 +282,14 @@ i=json.load(sys.stdin); i["environment"]=os.environ["NEW_ENV"]; print(json.dumps
 bump_constellation_generation() {
     local site_id="$1"
     local reason="$2"
-    local dcred="${GEODINEUM_CREDENTIALS_DIR:-/etc/geodineum/credentials}/valkey_daemon.password"
+    local host="${VALKEY_HOST:-127.0.0.1}"
     local port="${VALKEY_PORT:-47445}"
-    if [[ ! -r "$dcred" ]]; then
-        log_warning "Generation not bumped (daemon credential unreadable) — web tier serves stale config for up to 300 s"
+    if ! _valkey_env_daemon_cred; then
+        log_warning "Generation not bumped (daemon/node credential unreadable) — web tier serves stale config for up to 300 s"
         return 0
     fi
     local gen
-    gen=$(REDISCLI_AUTH="$(cat "$dcred")" valkey-cli -p "$port" --user gnode_daemon \
+    gen=$(REDISCLI_AUTH="$(cat "$_ENV_DCRED")" valkey-cli -h "$host" -p "$port" --user "$_ENV_DUSER" \
         FCALL GNODE_CONSTELLATION_GENERATION_INCR 0 "$site_id" "$reason" 2>&1) || gen=""
     gen="${gen#(integer) }"
     if [[ "$gen" =~ ^[0-9]+$ ]]; then

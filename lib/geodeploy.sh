@@ -21,10 +21,20 @@ _GD_SITE_POOL_LIB="$(dirname "${BASH_SOURCE[0]}")/site-pool.sh"
 _GEODEPLOY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=manifest-trust.sh
 [[ -f "${_GEODEPLOY_LIB_DIR}/manifest-trust.sh" ]] && source "${_GEODEPLOY_LIB_DIR}/manifest-trust.sh"
-if [[ -f "${_GEODEPLOY_LIB_DIR}/geodeploy-extras.sh" ]]; then
-    # shellcheck source=/dev/null
-    source "${_GEODEPLOY_LIB_DIR}/geodeploy-extras.sh"
-fi
+for _gd_extras in \
+    "${_GEODEPLOY_LIB_DIR}/geodeploy-extras.sh" \
+    "/etc/geodineum/hooks.d/geodeploy-extras.sh" \
+    "${GEODINEUM_PRO_DIR:-${GEODINEUM_ROOT:-/opt/geodineum}/Geodineum-pro}/lib/geodeploy-extras.sh"; do
+    if [[ -f "$_gd_extras" && ! -L "$_gd_extras" ]]; then
+        # When running as root, only source root-owned overlay hooks.
+        if [[ "$EUID" -ne 0 ]] || [[ "$(stat -c %u "$_gd_extras" 2>/dev/null || echo 1)" == "0" ]]; then
+            # shellcheck source=/dev/null
+            source "$_gd_extras"
+            break
+        fi
+    fi
+done
+unset _gd_extras
 
 # =============================================================================
 # Configuration
@@ -1606,6 +1616,17 @@ geodeploy_fix_all_credentials() {
         "${creds_dir}/valkey.password" \
         "${creds_dir}/valkey_client.password"; do
         [[ -f "$f" ]] && geodeploy_fix_credential "$f" "gnode"
+    done
+
+    # Per-node and replica credentials stay readable by gnode + geodineum-creds (0640)
+    # so both gnode-daemon and operator tools (bootstrap-loader, smoketest-node) work.
+    for f in \
+        "${creds_dir}/valkey_node.password" \
+        "${creds_dir}/valkey_replica.password"; do
+        if [[ -f "$f" ]]; then
+            _gd_own "$f" gnode geodineum-creds
+            _gd_mode "$f" 0640
+        fi
     done
 
     # COMMS reads its credentials through its group but cannot rewrite them.

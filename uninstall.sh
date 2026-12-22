@@ -58,6 +58,7 @@ fi
 DRY_RUN="false"       # commit by default; pass --dry-run to preview
 KEEP_DATA="false"     # preserve /var/lib/valkey
 KEEP_USERS="false"    # preserve geodineum groups + service users
+KEEP_WIREGUARD="false" # preserve wg-geodineum tunnel & /etc/wireguard/wg-geodineum.*
 INSTALL_ROOT="${GEODINEUM_ROOT:-/opt/geodineum}"
 DEPLOY_USER_CACHED="" # captured before /etc/geodineum/deploy.env is deleted
 
@@ -93,6 +94,7 @@ Options:
   --dry-run             Preview actions without deleting.
   --keep-data           Preserve /var/lib/valkey (skip data deletion prompt).
   --keep-users          Preserve geodineum groups + service users.
+  --keep-wireguard      Preserve wg-geodineum WireGuard tunnel & /etc/wireguard/wg-geodineum.*.
   --install-root <dir>  Component install root (default: ${GEODINEUM_ROOT:-/opt/geodineum}).
   --quiet               Suppress info/success log lines (errors + warnings still print).
   -h, --help            This message.
@@ -149,9 +151,10 @@ do_or_dry() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --dry-run)      DRY_RUN="true"; shift ;;
-            --keep-data)    KEEP_DATA="true"; shift ;;
-            --keep-users)   KEEP_USERS="true"; shift ;;
+            --dry-run)        DRY_RUN="true"; shift ;;
+            --keep-data)      KEEP_DATA="true"; shift ;;
+            --keep-users)     KEEP_USERS="true"; shift ;;
+            --keep-wireguard) KEEP_WIREGUARD="true"; shift ;;
             --install-root)
                 [[ $# -ge 2 ]] || { log_error "--install-root requires a path"; exit 1; }
                 INSTALL_ROOT="${2%/}"
@@ -244,6 +247,16 @@ phase_systemd_remove() {
         done <<<"$matches"
     done
 
+    for dropin in \
+        /etc/systemd/system/valkey-gnode.service.d/wg-ordering.conf \
+        /etc/systemd/system/valkey-server.service.d/wg-ordering.conf; do
+        if [[ -f "$dropin" ]]; then
+            do_or_dry "rm ${dropin}" /usr/bin/rm -f "$dropin"
+            do_or_dry "rmdir empty $(/usr/bin/dirname "$dropin")" /usr/bin/rmdir "$(/usr/bin/dirname "$dropin")" 2>/dev/null || true
+            found_any="true"
+        fi
+    done
+
     if [[ "$found_any" == "true" ]]; then
         do_or_dry "systemctl daemon-reload" /usr/bin/systemctl daemon-reload
     else
@@ -272,8 +285,8 @@ phase_valkey_redis_purge() {
         fi
     done
 
-    # A mask left by gNode's service install would survive into the next install.
-    for unit in valkey.service valkey-gnode.service; do
+    # A mask left by gNode's service install or purge_legacy_valkey_units would survive into the next install.
+    for unit in valkey.service valkey-gnode.service valkey-server.service; do
         if /usr/bin/systemctl is-enabled "$unit" 2>/dev/null | grep -q "^masked$"; then
             do_or_dry "systemctl unmask ${unit}" \
                 /usr/bin/systemctl unmask "$unit" 2>/dev/null || true
@@ -415,12 +428,21 @@ phase_etc_geodineum() {
     fi
 
     if [[ "$KEEP_DATA" == "true" ]]; then
-        log_info "--keep-data: preserving /etc/geodineum/credentials/"
+        log_info "--keep-data: preserving /etc/geodineum/credentials/ and node-identity.env"
         if [[ "$DRY_RUN" == "true" ]]; then
-            log_dry "rm /etc/geodineum/* (keep credentials/)"
+            log_dry "rm /etc/geodineum/* (keep credentials/ and components/gnode-daemon/node-identity.env)"
         else
-            log_info "rm /etc/geodineum/* (keep credentials/)"
+            log_info "rm /etc/geodineum/* (keep credentials/ and node-identity.env)"
+            local saved_node_id=""
+            if [[ -f /etc/geodineum/components/gnode-daemon/node-identity.env ]]; then
+                saved_node_id=$(/usr/bin/mktemp)
+                /usr/bin/cp -a /etc/geodineum/components/gnode-daemon/node-identity.env "$saved_node_id"
+            fi
             find /etc/geodineum -mindepth 1 -maxdepth 1 -not -name credentials -exec /usr/bin/rm -rf {} +
+            if [[ -n "$saved_node_id" ]]; then
+                /usr/bin/install -d -m 0750 /etc/geodineum/components/gnode-daemon
+                /usr/bin/mv "$saved_node_id" /etc/geodineum/components/gnode-daemon/node-identity.env
+            fi
         fi
     else
         do_or_dry "rm -rf /etc/geodineum/" /usr/bin/rm -rf /etc/geodineum/
@@ -663,7 +685,39 @@ phase_web_and_system_cleanup() {
             /usr/bin/systemctl reload fail2ban.service 2>/dev/null || true
     fi
 
-    # 5. Centralized logs & cache directories
+    # 5. Constellation WireGuard tunnel (wg-geodineum) & UFW rules
+    if [[ "$KEEP_WIREGUARD" == "true" ]]; then
+        log_info "--keep-wireguard passed — preserving wg-geodineum tunnel and /etc/wireguard/wg-geodineum.*"
+    else
+        local wg_present="false"
+        if /usr/bin/systemctl is-active --quiet wg-quick@wg-geodineum.service 2>/dev/null \
+            || /usr/bin/systemctl is-enabled --quiet wg-quick@wg-geodineum.service 2>/dev/null \
+            || [[ -e /etc/wireguard/wg-geodineum.conf ]] \
+            || [[ -e /etc/wireguard/wg-geodineum.key ]] \
+            || [[ -e /etc/wireguard/wg-geodineum.pub ]]; then
+            wg_present="true"
+        fi
+        if [[ "$wg_present" == "true" ]]; then
+            if [[ "$DRY_RUN" == "true" ]] || confirm "Stop and remove constellation WireGuard tunnel (wg-geodineum)?" y; then
+                do_or_dry "systemctl disable --now wg-quick@wg-geodineum.service" \
+                    /usr/bin/systemctl disable --now wg-quick@wg-geodineum.service 2>/dev/null || true
+                for wgf in /etc/wireguard/wg-geodineum.conf /etc/wireguard/wg-geodineum.key /etc/wireguard/wg-geodineum.pub; do
+                    if [[ -e "$wgf" ]]; then
+                        do_or_dry "rm ${wgf}" /usr/bin/rm -f "$wgf"
+                    fi
+                done
+                if /usr/bin/command -v ufw >/dev/null 2>&1; then
+                    do_or_dry "ufw delete allow 51820/udp" /usr/sbin/ufw delete allow 51820/udp 2>/dev/null || true
+                    do_or_dry "ufw delete allow in on wg-geodineum to any port 47445 proto tcp" \
+                        /usr/sbin/ufw delete allow in on wg-geodineum to any port 47445 proto tcp 2>/dev/null || true
+                fi
+            else
+                log_info "Preserved wg-geodineum WireGuard tunnel (operator declined)."
+            fi
+        fi
+    fi
+
+    # 6. Centralized logs & cache directories
     for d in /var/log/geodineum /var/cache/geodineum; do
         if [[ -d "$d" ]]; then
             do_or_dry "rm -rf ${d}" /usr/bin/rm -rf "$d"

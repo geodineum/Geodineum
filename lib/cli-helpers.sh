@@ -47,17 +47,27 @@ valkey_admin_cli() {
         log_info "  (run as root, or join group geodineum-creds)"
         return 1
     fi
-    REDISCLI_AUTH="$(cat "$pw_file")" valkey-cli -p "${VALKEY_PORT:-47445}" --no-auth-warning "$@"
+    REDISCLI_AUTH="$(cat "$pw_file")" valkey-cli -h "${VALKEY_HOST:-127.0.0.1}" -p "${VALKEY_PORT:-47445}" --no-auth-warning "$@"
 }
 
 valkey_daemon_cli() {
-    local pw_file="${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}/valkey_daemon.password"
+    local creds_dir="${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}"
+    local id_file="${GEODINEUM_NODE_IDENTITY_FILE:-/etc/geodineum/components/gnode-daemon/node-identity.env}"
+    local pw_file="" vk_user=""
+    if [[ -r "${creds_dir}/valkey_node.password" && -r "$id_file" ]]; then
+        vk_user="$(sed -n 's/^VALKEY_NODE_USER=["'\'']\{0,1\}\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$id_file" 2>/dev/null | head -n 1)"
+        [[ -n "$vk_user" ]] && pw_file="${creds_dir}/valkey_node.password"
+    fi
+    if [[ -z "$pw_file" ]]; then
+        pw_file="${creds_dir}/valkey_daemon.password"
+        vk_user="gnode_daemon"
+    fi
     if [[ ! -r "$pw_file" ]]; then
-        log_error "Daemon password not readable: $pw_file"
+        log_error "Daemon/node password not readable: $pw_file"
         log_info "  (run as root or gnode user, or as a member of geodineum-creds)"
         return 1
     fi
-    REDISCLI_AUTH="$(cat "$pw_file")" valkey-cli -p "${VALKEY_PORT:-47445}" --user gnode_daemon --no-auth-warning "$@"
+    REDISCLI_AUTH="$(cat "$pw_file")" valkey-cli -h "${VALKEY_HOST:-127.0.0.1}" -p "${VALKEY_PORT:-47445}" --user "$vk_user" --no-auth-warning "$@"
 }
 
 # Usage: valkey_client_cli <site_id> <args...>
@@ -72,7 +82,7 @@ valkey_client_cli() {
         log_error "Client password not readable: $pw_file"
         return 1
     fi
-    REDISCLI_AUTH="$(cat "$pw_file")" valkey-cli -p "${VALKEY_PORT:-47445}" --user "gnode_client_${site_id}" --no-auth-warning "$@"
+    REDISCLI_AUTH="$(cat "$pw_file")" valkey-cli -h "${VALKEY_HOST:-127.0.0.1}" -p "${VALKEY_PORT:-47445}" --user "gnode_client_${site_id}" --no-auth-warning "$@"
 }
 
 # =============================================================================

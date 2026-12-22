@@ -6,24 +6,24 @@
 #   VPN reachable -> bootstrap.env correct -> authenticated ValKey over the VPN
 #   -> gNode Lua functions present -> (optional) a read FCALL round-trips.
 #
-# Uses the daemon credential purely as a connectivity probe (it can PING,
-# FUNCTION LIST, and FCALL). Copy it from the master first:
-#   # master: sudo cat /etc/geodineum/credentials/valkey_daemon.password
-#   # node:   install it to /etc/geodineum/credentials/valkey_daemon.password
+# Uses this node's per-node ValKey identity (node-identity.env + valkey_node.password
+# installed by `install.sh --join <bundle>`) as a connectivity probe, falling back to
+# gnode_daemon + valkey_daemon.password on master/legacy hosts.
 #
 # Usage (as root or a user that can read the credential):
 #   sudo ./smoketest-node.sh [--master-ip <ip>] [--port 47445]
-#                            [--user gnode_daemon] [--password-file <path>]
+#                            [--user <acl_user>] [--password-file <path>]
 #                            [--site-id <id>]      # optional: also FCALLs health
 # =============================================================================
 set -uo pipefail
 
 BOOTSTRAP="/etc/geodineum/bootstrap.env"
 CREDS="/etc/geodineum/credentials"
+NODE_IDENTITY_ENV="/etc/geodineum/components/gnode-daemon/node-identity.env"
 MASTER_IP=""
 PORT=""
-USER_NAME="gnode_daemon"
-PW_FILE="${CREDS}/valkey_daemon.password"
+USER_NAME=""
+PW_FILE=""
 SITE_ID=""
 
 while [[ $# -gt 0 ]]; do
@@ -37,6 +37,19 @@ while [[ $# -gt 0 ]]; do
         *)               echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
+
+# Auto-detect per-node Bundle V2 identity first, then fall back to gnode_daemon.
+if [[ -z "$USER_NAME" && -z "$PW_FILE" ]]; then
+    if [[ -r "${CREDS}/valkey_node.password" && -r "$NODE_IDENTITY_ENV" ]]; then
+        _nu="$(sed -n 's/^VALKEY_NODE_USER=["'\'']\{0,1\}\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$NODE_IDENTITY_ENV" 2>/dev/null | head -n 1)"
+        if [[ -n "$_nu" ]]; then
+            USER_NAME="$_nu"
+            PW_FILE="${CREDS}/valkey_node.password"
+        fi
+    fi
+fi
+USER_NAME="${USER_NAME:-gnode_daemon}"
+PW_FILE="${PW_FILE:-${CREDS}/valkey_daemon.password}"
 
 # Fill defaults from bootstrap.env
 strip() { local v="$1"; v="${v//\"/}"; v="${v//\'/}"; echo "${v// /}"; }

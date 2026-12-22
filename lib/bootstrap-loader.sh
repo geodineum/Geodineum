@@ -1,5 +1,6 @@
 #!/bin/bash
-set -euo pipefail
+# Note: intentionally does NOT set -euo pipefail at top level because this file
+# is sourced by callers that manage their own shell options.
 
 # =============================================================================
 # Geodineum bootstrap loader, sourced by every component
@@ -92,10 +93,26 @@ load_bootstrap_disk_tier() {
     return 0
 }
 
-# Print a readable password file: VALKEY_PASSWORD_FILE, else daemon then admin creds.
+: "${GEODINEUM_NODE_IDENTITY_FILE:=/etc/geodineum/components/gnode-daemon/node-identity.env}"
+
+# Read VALKEY_NODE_USER from node-identity.env (if readable and well-formed).
+__geodineum_read_node_user() {
+    local id_file="${GEODINEUM_NODE_IDENTITY_FILE}"
+    [[ -r "$id_file" ]] || return 1
+    local u
+    u=$(sed -n 's/^VALKEY_NODE_USER=["'\'']\{0,1\}\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$id_file" 2>/dev/null | head -n 1)
+    [[ -n "$u" ]] || return 1
+    printf '%s' "$u"
+}
+
+# Print a readable password file: VALKEY_PASSWORD_FILE, else per-node identity, daemon, then admin creds.
 __geodineum_resolve_valkey_password() {
     if [[ -n "${VALKEY_PASSWORD_FILE:-}" ]] && [[ -r "$VALKEY_PASSWORD_FILE" ]]; then
         printf '%s' "$VALKEY_PASSWORD_FILE"
+        return 0
+    fi
+    if [[ -r "${VALKEY_CREDS_PATH}/valkey_node.password" ]] && __geodineum_read_node_user >/dev/null 2>&1; then
+        printf '%s' "${VALKEY_CREDS_PATH}/valkey_node.password"
         return 0
     fi
     local candidate
@@ -116,8 +133,20 @@ __geodineum_valkey_cli() {
     fi
     local user_arg=()
     case "$(basename "$pwfile")" in
-        valkey_daemon.password) user_arg=(--user gnode_daemon) ;;
-        # admin password: default user; no --user flag
+        valkey_node.password)
+            local _nu="${VALKEY_USER:-}"
+            [[ -z "$_nu" ]] && _nu="$(__geodineum_read_node_user 2>/dev/null || true)"
+            [[ -n "$_nu" ]] && user_arg=(--user "$_nu")
+            ;;
+        valkey_daemon.password)
+            user_arg=(--user "${VALKEY_USER:-gnode_daemon}")
+            ;;
+        valkey.password|valkey_admin.password)
+            # admin password: default user; no --user flag
+            ;;
+        *)
+            [[ -n "${VALKEY_USER:-}" ]] && user_arg=(--user "$VALKEY_USER")
+            ;;
     esac
     # The password goes in the environment (/proc/<pid>/environ is the owner's
     # alone), never in argv (-a), which any local user reads in /proc/<pid>/cmdline.
