@@ -171,8 +171,20 @@ def bridge(a, vk, ws, host):
         body = (W.lines(open_, lambda r: f"[{r['watch']}] ")
                 + "\n\nThey were found before the buttons existed and will not be sent again. Expected moves one into what is "
                   "expected; Not mine sends what to look at.")
-        entry = W.send(vk, a.site, a.env, "watch decisions", "watch-decisions", f"These {n} are waiting for your answer ({host})", body, 2,
-                       markup=W.keyboard(rows))
+        dispatch = {"channels": ["email", "telegram"], "digest_group": "watch"}
+        markup = W.keyboard(rows)
+        if markup:
+            dispatch["reply_markup"] = markup
+        entry = vk.call(
+            "XADD", f"{{{a.site}}}:gnode:comms:{a.env}", "*",
+            "site_id", a.site, "environment", a.env, "type", "alert",
+            "priority", "2", "timestamp", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sender", json.dumps({"name": "watch decisions"}),
+            "subject", f"These {n} are waiting for your answer ({host})",
+            "body", body[:3500],
+            "metadata", json.dumps({"source": "watch-decisions", "form_type": "alert", "compact": True}),
+            "dispatch", json.dumps(dispatch),
+        )
         print(f"  ..   the {n} open findings sent once with buttons: {entry}")
     W.save(sf, dict(st, bridge=int(time.time())), 0o640)
 

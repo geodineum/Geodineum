@@ -135,12 +135,14 @@ else
     ok "legacy bundle without VALKEY_NODE_USER refused fail-closed"
 fi
 
-# 1c. All 4 flavors map cleanly in apply_deploy_tier
+# 1c. All 6 worker flavors map cleanly in apply_deploy_tier (incl. comms & vault)
 for spec in \
     "compute|compute|true|false|false" \
     "web|minimal|true|false|false" \
     "full|standard|true|false|false" \
-    "replica|standard|false|true|false"; do
+    "replica|standard|false|true|false" \
+    "comms|comms|true|false|true" \
+    "vault|vault|true|false|false"; do
     IFS='|' read -r tier exp_prof exp_skip exp_rep exp_comms <<< "$spec"
     got="$(bash -c '
 set -euo pipefail
@@ -154,6 +156,12 @@ printf "%s|%s|%s|%s|%s" "$PROFILE" "$SKIP_LOCAL_VALKEY" "$VALKEY_REPLICA" "$WITH
     is "flavor ${tier} maps to expected profile/ValKey/COMMS defaults" \
         "$got" "${exp_prof}|${exp_skip}|${exp_rep}|${exp_comms}|10.77.0.1"
 done
+
+# 1d. comms & vault profiles install zero PHP/Apache/WordPress components
+COMMS_COMPS="$(bash -c 'log_error(){ :; }; source "'"${SB}/install_fns.sh"'"; get_profile_components comms')"
+VAULT_COMPS="$(bash -c 'log_error(){ :; }; source "'"${SB}/install_fns.sh"'"; get_profile_components vault')"
+is "comms profile selects gnode-daemon + geodineum-comms only" "$COMMS_COMPS" "gnode-daemon geodineum-comms"
+is "vault profile selects gnode-daemon + geodineum-bak only"   "$VAULT_COMPS" "gnode-daemon geodineum-bak"
 
 # -----------------------------------------------------------------------------
 # 2. Live ephemeral ValKey test: Bundle V2 worker with ONLY valkey_node.password

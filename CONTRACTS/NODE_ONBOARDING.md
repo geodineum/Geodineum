@@ -124,6 +124,9 @@ web · runs a daemon · holds ValKey):
 | `web` | yes | no | no | Serves sites; reaches the master over the VPN. |
 | `full` | yes | yes | no | Serves sites **and** processes commands. |
 | `compute` | no | yes | no | Daemon only — no web, no PHP, no DB, never exposed. Inference/GPU workers. |
+| `comms` | no | yes | no | Dedicated SMTP/DKIM/Telegram relay (`Geodineum-COMMS`) — isolates port 25 & mail reputation. |
+| `vault` | no | yes | no | Dedicated archive/backup/Horon mirror (`Geodineum-BAK` + Pro `Geodineum-STORE`) — no web, no GPU. |
+| `admin` | no | no | no | Roaming operator workstation (`wg-geodineum` + revocable `gnode_operator_<name>` + CLI; connect/disconnect anytime). |
 | `replica` | yes | yes | local replica | Local reads, VPN writes. **EXPERIMENTAL** (no read/write split yet). |
 
 Joining any non-standalone tier requires the master's VPN IP: pass `--master-ip`

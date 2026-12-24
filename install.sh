@@ -155,14 +155,14 @@ usage() {
     echo "  2. Components — standard (all) or custom selection"
     echo ""
     echo "Options:"
-    echo "  --profile <name>        Install predefined set: minimal, standard, compute"
+    echo "  --profile <name>        Install predefined set: minimal, standard, compute, comms, vault"
     echo "  --components <list>     Comma-separated components to install"
     echo "  --no-comms              Exclude Geodineum-COMMS (use a dedicated SMTP"
     echo "                          node, or notifications from the constellation master)"
     echo "  --with-comms            Force-include Geodineum-COMMS (non-interactive)"
     echo "  --install-root <path>   Production install location (default: /opt/geodineum)"
     echo "  --constellation-name <n> Name of a new constellation (default: geodineum; a-z, 0-9, _)"
-    echo "  --deploy-tier <tier>    web, full, compute, replica, or admin (join an existing constellation)"
+    echo "  --deploy-tier <tier>    web, full, compute, replica, admin, comms, or vault (join constellation)"
     echo "  --master-ip <ip>        Constellation master's VPN IP (with --deploy-tier; e.g. 10.66.0.1)"
     echo "  --join <bundle>         Join the constellation whose master ran 'geodineum node add' (the file it wrote)"
     echo "  --site <domain>         Deploy a WordPress site after install"
@@ -187,6 +187,8 @@ usage() {
     echo "  minimal     WordPress themes + gCore framework (no daemon)"
     echo "  standard    Full stack: daemon + ValKey + framework + themes + notifications + backup"
     echo "  compute     gNode daemon only — no web server, PHP, or database"
+    echo "  comms       Dedicated SMTP/DKIM/Telegram relay: gNode daemon + Geodineum-COMMS (no web/DB)"
+    echo "  vault       Dedicated archive/backup/Horon mirror: gNode daemon + Geodineum-BAK (no web/DB)"
     echo ""
     echo "Examples:"
     echo "  sudo $0                                     # Interactive guided setup"
@@ -342,7 +344,9 @@ get_profile_components() {
         minimal)    echo "gnode-client gcore gtemplate-wp" ;;
         standard)   echo "gnode-daemon gnode-client gcore gtemplate-wp gcube geodineum-comms geodineum-bak" ;;
         compute)    echo "gnode-daemon" ;;
-        *)          log_error "Unknown profile: $1 (available: minimal, standard, compute)"; exit 1 ;;
+        comms)      echo "gnode-daemon geodineum-comms" ;;
+        vault)      echo "gnode-daemon geodineum-bak" ;;
+        *)          log_error "Unknown profile: $1 (available: minimal, standard, compute, comms, vault)"; exit 1 ;;
     esac
 }
 
@@ -362,6 +366,17 @@ apply_deploy_tier() {
             [[ -z "$PROFILE" ]] && PROFILE="compute"
             SKIP_LOCAL_VALKEY="true"
             ;;
+        comms)
+            [[ -z "$PROFILE" ]] && PROFILE="comms"
+            SKIP_LOCAL_VALKEY="true"
+            if [[ "$COMMS_EXPLICIT" != "true" ]]; then
+                WITH_COMMS=true
+            fi
+            ;;
+        vault)
+            [[ -z "$PROFILE" ]] && PROFILE="vault"
+            SKIP_LOCAL_VALKEY="true"
+            ;;
         replica)
             [[ -z "$PROFILE" ]] && PROFILE="standard"
             VALKEY_REPLICA="true"
@@ -373,12 +388,13 @@ apply_deploy_tier() {
             return 0
             ;;
         *)
-            log_error "Unknown --deploy-tier: ${DEPLOY_TIER} (expected: web | full | compute | replica | admin)"
+            log_error "Unknown --deploy-tier: ${DEPLOY_TIER} (expected: web | full | compute | replica | admin | comms | vault)"
             exit 1
             ;;
     esac
-    # Joined workers receive notifications from the master unless --with-comms was explicit.
-    if [[ "$COMMS_EXPLICIT" != "true" ]]; then
+    # Joined workers receive notifications from the master unless --with-comms was explicit
+    # (except the dedicated `comms` relay tier, which exists specifically to run Geodineum-COMMS).
+    if [[ "$COMMS_EXPLICIT" != "true" && "$DEPLOY_TIER" != "comms" ]]; then
         WITH_COMMS=false
     fi
     if [[ -n "$MASTER_IP" ]]; then
@@ -1297,15 +1313,23 @@ phase_selection() {
             echo -e "       ${DIM}Never faces the internet. Reaches the constellation solely over${NC}"
             echo -e "       ${DIM}the WireGuard VPN. For inference, workers, and pipelines.${NC}"
             echo ""
+            echo -e "    ${BOLD}e) Comms${NC}          Dedicated SMTP/DKIM/Telegram relay (Geodineum-COMMS)"
+            echo -e "       ${DIM}Isolates port 25 and mail reputation from web/master hosts.${NC}"
+            echo ""
+            echo -e "    ${BOLD}f) Vault${NC}          Dedicated archive, backup & Horon mirror (Geodineum-BAK / STORE)"
+            echo -e "       ${DIM}High-storage durability node — no web server, no PHP, no GPU.${NC}"
+            echo ""
 
             local tier_choice
-            read -p "  Select [a/b/c/d, default: c]: " -n 1 tier_choice
+            read -p "  Select [a/b/c/d/e/f, default: c]: " -n 1 tier_choice
             echo ""
 
             case "${tier_choice:-c}" in
                 a|A) DEPLOY_TIER="web" ;;
                 b|B) DEPLOY_TIER="replica" ;;
                 d|D) DEPLOY_TIER="compute" ;;
+                e|E) DEPLOY_TIER="comms" ;;
+                f|F) DEPLOY_TIER="vault" ;;
                 *)   DEPLOY_TIER="full" ;;
             esac
 
@@ -2700,7 +2724,7 @@ provision_comms_acl() {
     )
     local acl_comms_keys=(
         "~*:gnode:comms:*" "~*:comms:config" "~*:comms:retry:*"
-        "~*:comms:messages:*" "~*:comms:stats:*"
+        "~*:comms:messages:*" "~*:comms:stats:*" "~*:comms:digest:*"
         "~*:comms:context:*" "~*:comms:active_context:*"
         # Read, never write: discovery.
         "%R~gnode:site:*" "%R~gnode:sites:*" "%R~gnode:routing:*" "%R~topology:*"

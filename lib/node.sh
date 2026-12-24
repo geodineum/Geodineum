@@ -9,7 +9,7 @@ usage_node() {
     cat <<EOF
 Usage: sudo geodineum node <add|remove|expose|show> ...
 
-  add <name> <ip:port|roaming> [--tier web|full|compute|replica|admin] [--yes]
+  add <name> <ip:port|roaming> [--tier web|full|compute|replica|admin|comms|vault] [--yes]
         On the master. Enrolls a new machine: its WireGuard peer, its own ValKey
         identity (`gnode_node_<name>` for workers, or revocable `gnode_operator_<name>`
         for `--tier admin`), and a bundle file naming the constellations it will serve.
@@ -67,7 +67,7 @@ cmd_node_add() {
         || [[ "$endpoint" =~ ^[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] \
         || { log_error "Endpoint must be <public-ip-or-host>:<wireguard-port>, e.g. 203.0.113.7:51820 (roaming allowed with --pubkey or --tier admin)"; exit 2; }
     [[ -z "$pubkey" || "$pubkey" =~ ^[A-Za-z0-9+/]{42,43}=$ ]] || { log_error "--pubkey is not a WireGuard public key"; exit 2; }
-    case "$tier" in ""|web|full|compute|replica|admin) ;; *) log_error "--tier must be web, full, compute, replica or admin"; exit 2 ;; esac
+    case "$tier" in ""|web|full|compute|replica|admin|comms|vault) ;; *) log_error "--tier must be web, full, compute, replica, admin, comms or vault"; exit 2 ;; esac
     require_sudo "Adding a node"
     _nd_setup
     [[ "$name" != "$(gnode_cli_node_id)" ]] || { log_error "'$name' is this node"; exit 2; }
