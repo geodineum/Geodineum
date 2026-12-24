@@ -9,14 +9,15 @@ usage_node() {
     cat <<EOF
 Usage: sudo geodineum node <add|remove|expose|show> ...
 
-  add <name> <ip:port> [--tier web|full|compute|replica] [--yes]
+  add <name> <ip:port|roaming> [--tier web|full|compute|replica|admin] [--yes]
         On the master. Enrolls a new machine: its WireGuard peer, its own ValKey
-        identity, and a bundle file naming the constellations it will serve. Prints
-        the command the new machine runs (install.sh --join <bundle>). The first
-        node add sets up the constellation's mesh.
+        identity (`gnode_node_<name>` for workers, or revocable `gnode_operator_<name>`
+        for `--tier admin`), and a bundle file naming the constellations it will serve.
+        Prints the command the new machine runs (`install.sh --join <bundle>`). The
+        first node add sets up the constellation's mesh.
   add <name> <ip:port|roaming> --pubkey <key>
-        A machine that made its own WireGuard key (an admin laptop: roaming): adds
-        the peer only and prints the [Interface]/[Peer] lines for that machine.
+        A machine that made its own WireGuard key (manual peer setup): adds the peer
+        only and prints the [Interface]/[Peer] lines for that machine.
   remove <name> [--dry-run] [--force]
         On the master. Removes the node from every constellation this master serves
         (entity and the placements on it), its WireGuard peer and its ValKey
@@ -62,10 +63,11 @@ cmd_node_add() {
     done
     [[ -n "$name" && -n "$endpoint" ]] || { usage_node; exit 2; }
     _nd_name_ok "$name" || { log_error "'$name' is not a usable node id (lowercase letters, digits, -)"; exit 2; }
-    [[ "$endpoint" == roaming && -n "$pubkey" ]] || [[ "$endpoint" =~ ^[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] \
-        || { log_error "Endpoint must be <public-ip-or-host>:<wireguard-port>, e.g. 203.0.113.7:51820 (roaming only with --pubkey)"; exit 2; }
+    [[ "$endpoint" == roaming && ( -n "$pubkey" || "$tier" == admin ) ]] \
+        || [[ "$endpoint" =~ ^[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] \
+        || { log_error "Endpoint must be <public-ip-or-host>:<wireguard-port>, e.g. 203.0.113.7:51820 (roaming allowed with --pubkey or --tier admin)"; exit 2; }
     [[ -z "$pubkey" || "$pubkey" =~ ^[A-Za-z0-9+/]{42,43}=$ ]] || { log_error "--pubkey is not a WireGuard public key"; exit 2; }
-    case "$tier" in ""|web|full|compute|replica) ;; *) log_error "--tier must be web, full, compute or replica"; exit 2 ;; esac
+    case "$tier" in ""|web|full|compute|replica|admin) ;; *) log_error "--tier must be web, full, compute, replica or admin"; exit 2 ;; esac
     require_sudo "Adding a node"
     _nd_setup
     [[ "$name" != "$(gnode_cli_node_id)" ]] || { log_error "'$name' is this node"; exit 2; }

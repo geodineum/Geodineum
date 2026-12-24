@@ -162,7 +162,7 @@ usage() {
     echo "  --with-comms            Force-include Geodineum-COMMS (non-interactive)"
     echo "  --install-root <path>   Production install location (default: /opt/geodineum)"
     echo "  --constellation-name <n> Name of a new constellation (default: geodineum; a-z, 0-9, _)"
-    echo "  --deploy-tier <tier>    web, full, compute, or replica (join an existing constellation)"
+    echo "  --deploy-tier <tier>    web, full, compute, replica, or admin (join an existing constellation)"
     echo "  --master-ip <ip>        Constellation master's VPN IP (with --deploy-tier; e.g. 10.66.0.1)"
     echo "  --join <bundle>         Join the constellation whose master ran 'geodineum node add' (the file it wrote)"
     echo "  --site <domain>         Deploy a WordPress site after install"
@@ -367,8 +367,13 @@ apply_deploy_tier() {
             VALKEY_REPLICA="true"
             log_warning "Replica tier is EXPERIMENTAL (no read/write split yet — writes must reach the master)."
             ;;
+        admin)
+            SKIP_LOCAL_VALKEY="true"
+            log_info "Deploy tier: admin (roaming operator workstation — zero daemons, zero web server)"
+            return 0
+            ;;
         *)
-            log_error "Unknown --deploy-tier: ${DEPLOY_TIER} (expected: web | full | compute | replica)"
+            log_error "Unknown --deploy-tier: ${DEPLOY_TIER} (expected: web | full | compute | replica | admin)"
             exit 1
             ;;
     esac
@@ -4770,8 +4775,15 @@ main() {
         parse_constellation_bundle "$JOIN_BUNDLE" || { log_error "--join: could not parse ${JOIN_BUNDLE} (see above)"; exit 1; }
         if [[ -z "$DEPLOY_TIER" ]]; then
             [[ "$YES_MODE" == "true" ]] && { log_error "--join --yes needs a tier: pass --deploy-tier, or --tier to 'geodineum node add'"; exit 1; }
-            read -r -p "  Tier for this node [web/full/compute/replica, default: compute]: " DEPLOY_TIER
+            read -r -p "  Tier for this node [web/full/compute/replica/admin, default: compute]: " DEPLOY_TIER
             DEPLOY_TIER="${DEPLOY_TIER:-compute}"
+        fi
+        # Roaming admin workstation: installs zero daemons/sites/ValKey — delegate straight to join-as-admin.sh.
+        if [[ "$DEPLOY_TIER" == "admin" ]]; then
+            local _admin_args=(--join "$JOIN_BUNDLE" --cli-from "$SCRIPT_DIR")
+            [[ "$DRY_RUN" == "true" ]] && _admin_args+=(--dry-run)
+            log_info "Delegating --tier admin bundle to scripts/join-as-admin.sh (roaming operator workstation)"
+            exec bash "${SCRIPT_DIR}/scripts/join-as-admin.sh" "${_admin_args[@]}"
         fi
     fi
 

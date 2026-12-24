@@ -294,5 +294,46 @@ else
     fail "uninstall.sh missing --keep-wireguard option"
 fi
 
+# 5. Roaming --tier admin bundle delegation in install.sh --dry-run (zero daemons, zero mutation)
+ADMIN_BUNDLE="${SB}/laptop-admin.geodineum-bundle"
+python3 - <<PY
+import base64
+raw = """===GEODINEUM-CONSTELLATION-BUNDLE-V2===
+name=laptop
+vpn_ip=10.66.0.9
+master_ip=10.66.0.1
+constellations=geodineum
+tier=admin
+---WIREGUARD---
+[Interface]
+Address = 10.66.0.9/24
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+Endpoint = 176.9.79.145:51820
+AllowedIPs = 10.66.0.0/24
+PersistentKeepalive = 25
+---VALKEY_DAEMON_PASSWORD---
+
+---VALKEY_REPLICA_PASSWORD---
+
+---VALKEY_NODE_USER---
+gnode_operator_laptop
+---VALKEY_NODE_PASSWORD---
+OpSecretTestPw1234567890
+===END===
+"""
+open("${ADMIN_BUNDLE}", "w").write(base64.b64encode(raw.encode()).decode())
+PY
+ADMIN_OUT="$(bash "${HERE}/install.sh" --join "$ADMIN_BUNDLE" --dry-run --yes 2>&1 || true)"
+if grep -q "Delegating --tier admin bundle to scripts/join-as-admin.sh" <<<"$ADMIN_OUT" \
+   && grep -q "gnode_operator_laptop" <<<"$ADMIN_OUT" \
+   && [[ -f "$ADMIN_BUNDLE" ]]; then
+    ok "install.sh --join admin bundle delegates cleanly to join-as-admin.sh in --dry-run without shredding"
+else
+    fail "install.sh --join admin bundle delegation failed: ${ADMIN_OUT}"
+fi
+
 echo "== ${PASS} ok, ${FAIL} failed"
 exit $(( FAIL > 0 ))
