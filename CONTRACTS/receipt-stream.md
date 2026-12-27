@@ -5,7 +5,7 @@ A command's outcome travels on three channels, one per need:
 | Channel | Key | Lifetime | Read by |
 |---|---|---|---|
 | Reply | `{site}:res:{id}` | seconds | the caller |
-| **Receipt** | `{site}:gnode:receipts:{env}` (stream) | 30 days | observers, each with its own consumer group or cursor |
+| **Receipt** | `{site}:gnode:receipts:{env}` (stream) | 3 days once STORE has it, at most 30 | observers, each with its own consumer group or cursor; Geodineum-STORE keeps it |
 | Command | `{site}:gnode:unified:{env}` (stream) | — | the services that handle it |
 
 A receipt is metadata and a reference, never the result body. It is signed, so it can sit on a
@@ -61,7 +61,16 @@ producer publishes its own entry at start (idempotent). A verifier resolves `sig
 
 ## Retention
 
-Each producer trims the stream with `XTRIM MINID ~ <now − 30 d>` after it writes.
+Geodineum-STORE keeps every receipt (two years, payments seven). It reads the stream in a group per
+adapter, `geodineum-store:<adapter>`, and acknowledges an entry only once it has written it. The
+stream itself is the hot copy:
+
+- A receipt that every `geodineum-store:*` group has acknowledged leaves the stream once it is 3 days
+  old. Today's and yesterday's stay for the observers that read them here (COMMS's morning summary).
+- A receipt STORE has not written stays, up to 30 days. Nothing stays longer, with or without STORE.
+- gnode-daemon trims to that after it writes, asking STORE's groups at most once a minute per stream.
+  It says once a day when a stream has no STORE group. The other producers trim with
+  `XTRIM MINID ~ <now − 30 d>`, which never cuts what the daemon keeps.
 
 ## Conformance
 
