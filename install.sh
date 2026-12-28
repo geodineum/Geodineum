@@ -318,6 +318,13 @@ _txn_on_exit() {
     if [[ "${TXN_ACTIVE}" == "true" && "${TXN_COMMITTED}" != "true" && "${DRY_RUN:-false}" != "true" ]]; then
         rollback
     fi
+    # Clean up temporary ssh-agent started for a passphrase-protected deploy key.
+    if [[ -n "${SSH_AGENT_PID:-}" && -n "${SSH_AGENT_CLEANUP_USER:-}" ]]; then
+        sudo -u "$SSH_AGENT_CLEANUP_USER" kill "$SSH_AGENT_PID" 2>/dev/null || true
+    fi
+    if [[ -n "${SSH_AGENT_CLEANUP_ENV:-}" ]]; then
+        rm -f "$SSH_AGENT_CLEANUP_ENV" 2>/dev/null || true
+    fi
     exit "$exit_rc"
 }
 
@@ -731,8 +738,8 @@ ensure_ssh_agent_loaded() {
     log_success "Deploy key loaded in ssh-agent (pid ${SSH_AGENT_PID}); subsequent clones won't prompt"
 
     export SSH_AUTH_SOCK SSH_AGENT_PID
-
-    trap 'sudo -u '"$user"' kill "$SSH_AGENT_PID" 2>/dev/null || true; rm -f "'"$agent_env"'" 2>/dev/null || true' EXIT
+    SSH_AGENT_CLEANUP_USER="$user"
+    SSH_AGENT_CLEANUP_ENV="$agent_env"
 }
 
 # sudo -u that keeps SSH_AUTH_SOCK, so git reaches the loaded ssh-agent.
@@ -879,66 +886,55 @@ EOF_DEPLOY_ENV
         log_detail "Persisted deploy identity to /etc/geodineum/deploy.env (root:geodineum-bootstrap 0640)"
     fi
 
-    # --- SSH deploy key setup & GitHub clone protocol ---
-    # Public Geodineum repos clone over HTTPS with zero key setup. An SSH deploy
-    # key is only needed for private forks/extensions or SSH-based auto-deploy.
+    # --- GitHub clone protocol (public HTTPS by default; SSH is explicit opt-in) ---
+    # All public Geodineum repos clone anonymously over HTTPS with zero deploy keys.
+    # SSH deploy key setup only runs when the operator explicitly requests
+    # GEODINEUM_GIT_PROTOCOL=ssh (e.g. private forks/overlays) or already has a
+    # configured ~/.ssh/id_ed25519_geodeploy key.
     local ssh_dir="${DEPLOY_HOME}/.ssh"
     local deploy_key="${ssh_dir}/id_ed25519_geodeploy"
     local ssh_config="${ssh_dir}/config"
     local want_ssh_setup=false
 
-    if [[ -n "${GITHUB_TOKEN:-}" ]] && [[ "$GIT_PROTOCOL" != "ssh" ]]; then
-        log_info "GEODINEUM_GITHUB_TOKEN is set — skipping SSH deploy key prompt"
-    elif [[ "$GIT_PROTOCOL" == "https" ]]; then
-        log_info "GEODINEUM_GIT_PROTOCOL=https — skipping SSH deploy key prompt"
-    elif [[ -f "$deploy_key" ]]; then
-        log_success "Deploy key exists: ${deploy_key}"
-        want_ssh_setup=true
-    elif [[ "$YES_MODE" == "true" ]] && [[ "$GIT_PROTOCOL" != "ssh" ]]; then
-        log_info "Non-interactive mode (--yes) with no deploy key — using HTTPS for public repos"
-    elif [[ "$GIT_PROTOCOL" == "ssh" ]] && [[ "$YES_MODE" == "true" ]]; then
-        log_warning "GEODINEUM_GIT_PROTOCOL=ssh set but ${deploy_key} not found (will check user's default SSH key)"
-    else
-        echo ""
-        echo -e "  ${BOLD}GitHub Clone Authentication (Optional SSH Deploy Key)${NC}"
-        echo -e "  Public Geodineum repos clone over HTTPS with no SSH key required."
-        echo -e "  Only generate a read-only SSH deploy key if you are pulling private"
-        echo -e "  repos or enabling SSH-based auto-deploy."
-        echo ""
-
-        local key_choice="N"
-        if [[ "$GIT_PROTOCOL" == "ssh" ]]; then
-            read -r -p "  Generate a new SSH deploy key? [Y/n]: " -n 1 key_choice
+    if [[ "$GIT_PROTOCOL" == "ssh" ]]; then
+        if [[ -f "$deploy_key" ]]; then
+            log_success "Deploy key exists: ${deploy_key}"
+            want_ssh_setup=true
+        elif [[ "$YES_MODE" == "true" ]]; then
+            log_warning "GEODINEUM_GIT_PROTOCOL=ssh set but ${deploy_key} not found (will check user's default SSH key)"
+        else
+            echo ""
+            echo -e "  ${BOLD}GitHub SSH Deploy Key (GEODINEUM_GIT_PROTOCOL=ssh)${NC}"
+            local key_choice="Y"
+            read -r -p "  Generate a new SSH deploy key at ${deploy_key}? [Y/n]: " -n 1 key_choice
             echo ""
             key_choice="${key_choice:-Y}"
-        else
-            read -r -p "  Configure an SSH deploy key for private repos / auto-deploy? [y/N]: " -n 1 key_choice
-            echo ""
-            key_choice="${key_choice:-N}"
-        fi
 
-        if [[ "$key_choice" =~ ^[Yy]$ ]]; then
-            mkdir -p "$ssh_dir"
-            chown "$DEPLOY_USER:$DEPLOY_USER" "$ssh_dir"
-            chmod 700 "$ssh_dir"
+            if [[ "$key_choice" =~ ^[Yy]$ ]]; then
+                mkdir -p "$ssh_dir"
+                chown "$DEPLOY_USER:$DEPLOY_USER" "$ssh_dir"
+                chmod 700 "$ssh_dir"
 
-            su - "$DEPLOY_USER" -c "ssh-keygen -t ed25519 -f '${deploy_key}' -N '' -C 'geodeploy@$(hostname) read-only'" 2>/dev/null
-            chmod 600 "$deploy_key"
-            chmod 644 "${deploy_key}.pub"
-            log_success "Deploy key generated"
-            echo ""
-            echo -e "  ${BOLD}Public key (upload this to GitHub as a deploy key or machine user):${NC}"
-            echo ""
-            cat "${deploy_key}.pub"
-            echo ""
-
-            if [[ "$YES_MODE" != "true" ]]; then
+                su - "$DEPLOY_USER" -c "ssh-keygen -t ed25519 -f '${deploy_key}' -N '' -C 'geodeploy@$(hostname) read-only'" 2>/dev/null
+                chmod 600 "$deploy_key"
+                chmod 644 "${deploy_key}.pub"
+                log_success "Deploy key generated"
+                echo ""
+                echo -e "  ${BOLD}Public key (upload this to GitHub as a deploy key or machine user):${NC}"
+                echo ""
+                cat "${deploy_key}.pub"
+                echo ""
                 read -r -p "  Press Enter after adding the key to GitHub..." _
+                want_ssh_setup=true
+            else
+                log_info "Skipping SSH deploy key generation"
             fi
-            want_ssh_setup=true
-        else
-            log_info "Skipping SSH deploy key — public repos will clone over HTTPS"
         fi
+    elif [[ -f "$deploy_key" ]] && [[ -z "${GITHUB_TOKEN:-}" ]] && [[ "$GIT_PROTOCOL" != "https" ]]; then
+        log_success "Existing deploy key detected: ${deploy_key}"
+        want_ssh_setup=true
+    else
+        log_info "Public HTTPS mode — no SSH deploy key needed"
     fi
 
     if [[ "$want_ssh_setup" == "true" ]] && [[ -f "$deploy_key" ]]; then
