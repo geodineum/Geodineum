@@ -45,13 +45,23 @@ ensure_system_user() {
         return 0
     fi
     log_info "Creating '${username}' system user"
-    /usr/sbin/adduser --system --quiet \
-        --home "$home" --no-create-home \
-        --shell "$shell" --group --gecos "$gecos" \
-        "$username" 2>/dev/null || {
-            log_warning "adduser failed for '${username}'"
-            return 1
-        }
+    if /usr/bin/getent group "$username" >/dev/null 2>&1; then
+        /usr/sbin/adduser --system --quiet \
+            --home "$home" --no-create-home \
+            --shell "$shell" --ingroup "$username" --gecos "$gecos" \
+            "$username" 2>/dev/null || {
+                log_warning "adduser failed for '${username}'"
+                return 1
+            }
+    else
+        /usr/sbin/adduser --system --quiet \
+            --home "$home" --no-create-home \
+            --shell "$shell" --group --gecos "$gecos" \
+            "$username" 2>/dev/null || {
+                log_warning "adduser failed for '${username}'"
+                return 1
+            }
+    fi
     return 0
 }
 

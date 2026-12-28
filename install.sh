@@ -72,6 +72,7 @@ COMPONENTS=""
 # Optional even in the standard profile: a joining node may get notifications from elsewhere.
 WITH_COMMS=true
 COMMS_EXPLICIT=false
+EXCLUDE_GCUBE=false
 SITE_DOMAIN=""
 SITE_THEME=""
 SITE_ENV=""
@@ -930,9 +931,8 @@ EOF_DEPLOY_ENV
                 log_info "Skipping SSH deploy key generation"
             fi
         fi
-    elif [[ -f "$deploy_key" ]] && [[ -z "${GITHUB_TOKEN:-}" ]] && [[ "$GIT_PROTOCOL" != "https" ]]; then
-        log_success "Existing deploy key detected: ${deploy_key}"
-        want_ssh_setup=true
+    elif [[ "$GIT_PROTOCOL" == "ssh" ]]; then
+        : # handled above
     else
         log_info "Public HTTPS mode — no SSH deploy key needed"
     fi
@@ -964,30 +964,17 @@ SSHEOF
 
     # --- Resolve GitHub clone protocol ---
     log_info "Resolving GitHub clone protocol..."
-    if [[ "$GIT_PROTOCOL" == "https" ]] && [[ -n "${GITHUB_TOKEN:-}" ]]; then
-        log_success "HTTPS+PAT (GEODINEUM_GIT_PROTOCOL=https + token set)"
-        GITHUB_CLONE_PREFIX="https://x-access-token:${GITHUB_TOKEN}@github.com/"
-        GITHUB_CLONE_SUFFIX=".git"
-    elif [[ "$GIT_PROTOCOL" == "https" ]]; then
-        log_success "HTTPS (GEODINEUM_GIT_PROTOCOL=https)"
-        GITHUB_CLONE_PREFIX="https://github.com/"
-        GITHUB_CLONE_SUFFIX=".git"
-    elif [[ -n "${GITHUB_TOKEN:-}" ]] && [[ "$GIT_PROTOCOL" != "ssh" ]]; then
-        log_success "HTTPS+PAT (GEODINEUM_GITHUB_TOKEN set)"
-        GITHUB_CLONE_PREFIX="https://x-access-token:${GITHUB_TOKEN}@github.com/"
-        GITHUB_CLONE_SUFFIX=".git"
-    elif [[ "$GIT_PROTOCOL" == "ssh" ]] && [[ -f "${deploy_key}" ]]; then
+    if [[ "$GIT_PROTOCOL" == "ssh" ]] && [[ -f "${deploy_key}" ]]; then
         log_success "SSH (GEODINEUM_GIT_PROTOCOL=ssh + deploy key present)"
-        GITHUB_CLONE_PREFIX="git@github-deploy:"
-        GITHUB_CLONE_SUFFIX=".git"
-    elif [[ -f "${deploy_key}" ]] && grep -q "Host github-deploy" "$ssh_config" 2>/dev/null; then
-        # Not probed with `ssh -T`: under su it gives false negatives.
-        log_success "SSH via github-deploy (deploy key + alias present)"
         GITHUB_CLONE_PREFIX="git@github-deploy:"
         GITHUB_CLONE_SUFFIX=".git"
     elif [[ "$GIT_PROTOCOL" == "ssh" ]] && su - "$DEPLOY_USER" -c "ssh -T git@github.com -o StrictHostKeyChecking=accept-new 2>&1" | grep -qi "successfully authenticated"; then
         log_success "Deploy user's own SSH key authenticates to github.com — using that"
         GITHUB_CLONE_PREFIX="git@github.com:"
+        GITHUB_CLONE_SUFFIX=".git"
+    elif [[ -n "${GITHUB_TOKEN:-}" ]]; then
+        log_success "HTTPS+PAT (GEODINEUM_GITHUB_TOKEN set)"
+        GITHUB_CLONE_PREFIX="https://x-access-token:${GITHUB_TOKEN}@github.com/"
         GITHUB_CLONE_SUFFIX=".git"
     else
         log_success "HTTPS (https://github.com/ — public repos require no SSH key)"
@@ -1709,7 +1696,7 @@ phase_selection() {
         echo ""
 
         case "${theme_choice:-1}" in
-            2) ;;
+            2) EXCLUDE_GCUBE=true ;;
             *) COMPONENTS="${COMPONENTS:+${COMPONENTS},}gcube" ;;
         esac
     fi
@@ -1798,10 +1785,16 @@ phase_prerequisites() {
             log_warning "Not running as root (dry-run mode — continuing)"
         else
             log_error "This installer must be run as root (sudo)"
-            exit 1
+            return 1
         fi
     else
         log_success "Running as root"
+    fi
+
+    # Clear any orphaned valkey/redis dpkg-statoverride BEFORE the first apt-get call,
+    # otherwise dpkg aborts every Phase 3 package install with "unknown system user 'valkey'".
+    if [[ "$DRY_RUN" != "true" ]] && [[ "$HAS_APT" == "true" ]]; then
+        clear_orphaned_valkey_statoverrides
     fi
 
     apt_install() {
@@ -2056,11 +2049,25 @@ phase_prerequisites() {
         if confirm "Install PHP 8.x and required extensions?"; then
             # gTemplate's config loader needs php-yaml.
             apt_install "PHP" php php-cli php-fpm php-redis php-mbstring php-xml \
-                php-curl php-zip php-intl php-igbinary php-yaml php-apcu || exit 1
+                php-curl php-zip php-intl php-igbinary php-yaml php-apcu || return 1
             # Bundled into PHP 8 on some distros, so failure is fine.
             apt_install "php-json" php-json 2>/dev/null || true
             HAS_PHP=true
             log_success "PHP installed with extensions"
+        fi
+    elif needs_php "${resolved[@]}" && [[ "$HAS_PHP" == "true" ]] && [[ "$HAS_APT" == "true" ]]; then
+        local _loaded_mods _ext _missing_php_pkgs=()
+        _loaded_mods=$(timeout 5 php -m 2>/dev/null </dev/null || echo "")
+        for _ext in redis mbstring xml curl zip intl igbinary yaml apcu; do
+            if ! echo "$_loaded_mods" | grep -qi "^${_ext}$"; then
+                _missing_php_pkgs+=("php-${_ext}")
+            fi
+        done
+        if [[ ${#_missing_php_pkgs[@]} -gt 0 ]]; then
+            log_info "Installing missing PHP extension(s): ${_missing_php_pkgs[*]}..."
+            apt_update
+            apt_install "PHP extensions" "${_missing_php_pkgs[@]}" \
+                || log_warning "Some PHP extensions failed to install: ${_missing_php_pkgs[*]}"
         fi
     fi
 
@@ -2290,7 +2297,7 @@ StartLimitBurst=3
 
 [Service]
 Type=notify
-ExecStart=${valkey_bin} /etc/valkey/valkey.conf
+ExecStart=${valkey_bin} /etc/valkey/valkey.conf --supervised systemd --daemonize no
 ExecStop=${valkey_cli_bin} -p 47445 shutdown nosave
 Restart=on-failure
 RestartSec=2s
@@ -2384,7 +2391,10 @@ install_valkey_from_source() {
         cd "valkey-${valkey_ver}"
         log_info "Compiling Valkey ${valkey_ver} (this takes ~30-60 seconds)..."
         # USE_SYSTEMD=yes lets the unit use Type=notify.
-        if ! make USE_SYSTEMD=yes BUILD_TLS=no -j"$(nproc)" >/dev/null 2>&1; then
+        local make_log="${tmp}/make.log"
+        if ! make USE_SYSTEMD=yes BUILD_TLS=no -j"$(nproc)" >"$make_log" 2>&1; then
+            log_error "Valkey compilation failed (last 20 lines):"
+            tail -n 20 "$make_log" | sed 's/^/    /'
             return 1
         fi
 
@@ -2409,7 +2419,7 @@ install_valkey_from_source() {
 # Geodineum-managed Valkey config (source build).
 # Port 47445 = the canonical Geodineum port.
 port 47445
-bind 127.0.0.1 ::1
+bind 127.0.0.1 -::1
 protected-mode yes
 dir /var/lib/valkey
 logfile /var/log/valkey/valkey-server.log
@@ -2432,7 +2442,7 @@ StartLimitBurst=3
 
 [Service]
 Type=notify
-ExecStart=/usr/local/bin/valkey-server /etc/valkey/valkey.conf
+ExecStart=/usr/local/bin/valkey-server /etc/valkey/valkey.conf --supervised systemd --daemonize no
 ExecStop=/usr/local/bin/valkey-cli -p 47445 shutdown nosave
 Restart=on-failure
 RestartSec=2s
@@ -2596,7 +2606,7 @@ verify_valkey_admin_auth() {
 
     log_warning "ValKey admin auth verification failed (PING did not return PONG within 5s)"
     log_info "Inspect: REDISCLI_AUTH=\"\$(sudo cat ${pwfile})\" valkey-cli -p ${valkey_port} PING"
-    log_info "Inspect: sudo journalctl -u valkey-server --no-pager -n 50"
+    log_info "Inspect: sudo journalctl -u valkey-gnode --no-pager -n 50"
     return 1
 }
 
@@ -2680,7 +2690,7 @@ phase_valkey() {
     fi
 
     echo ""
-    echo "  ${BOLD}ValKey installation method:${NC}"
+    echo -e "  ${BOLD}ValKey installation method:${NC}"
     echo ""
     echo -e "    ${BOLD}1) native${NC}     Install valkey-server via apt (recommended)"
     echo -e "    ${BOLD}2) docker${NC}     Run ValKey in Docker container"
@@ -2744,10 +2754,10 @@ phase_valkey() {
             fi
 
             local valkey_pkg=""
-            if apt-get install -y -qq valkey-server 2>/dev/null; then
+            if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq valkey-server 2>/dev/null; then
                 valkey_pkg="valkey-server"
                 log_success "valkey-server installed via apt"
-            elif apt-get install -y -qq valkey 2>/dev/null; then
+            elif DEBIAN_FRONTEND=noninteractive apt-get install -y -qq valkey 2>/dev/null; then
                 valkey_pkg="valkey"
                 log_success "valkey installed via apt"
             else
@@ -2756,11 +2766,11 @@ phase_valkey() {
                     valkey_pkg="valkey-source"
                     log_success "Valkey built from source"
                 else
-                    log_warning "Valkey source build failed"
+                    log_error "Valkey source build failed"
                     log_info "Fallbacks:"
                     log_info "  Docker:  docker run -d -p 47445:6379 valkey/valkey:latest"
                     log_info "  Manual:  https://valkey.io/topics/installation/"
-                    return
+                    return 1
                 fi
             fi
             export VALKEY_PKG="$valkey_pkg"
@@ -2770,7 +2780,7 @@ phase_valkey() {
                     && [[ ! -f /etc/valkey/valkey.conf ]] \
                     && dpkg -L "$valkey_pkg" 2>/dev/null | grep -qx /etc/valkey/valkey.conf; then
                 log_warning "/etc/valkey/valkey.conf missing despite installed ${valkey_pkg} — repairing"
-                if apt-get install --reinstall -y -qq \
+                if DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y -qq \
                         -o Dpkg::Options::="--force-confmiss" "$valkey_pkg" >/dev/null 2>&1 \
                         && [[ -f /etc/valkey/valkey.conf ]]; then
                     log_success "Restored /etc/valkey/valkey.conf via dpkg --force-confmiss"
@@ -2781,13 +2791,31 @@ phase_valkey() {
                 fi
             fi
 
-            # The source build writes its own conf and unit; only the apt paths are adjusted here.
+            # Normalize /etc/valkey/valkey.conf for our Type=notify valkey-gnode.service:
+            # Debian/Ubuntu packages ship `daemonize yes` and `supervised auto/no`, which
+            # makes valkey-server fork and immediately fail under Type=notify.
             local conf_file="/etc/valkey/valkey.conf"
             local svc_name="valkey-gnode"
 
             if [[ "$valkey_pkg" != "valkey-source" ]] && [[ -f "$conf_file" ]]; then
-                sed -i "s/^port .*/port 47445/" "$conf_file"
-                log_detail "Configured ${svc_name} port 47445 (in ${conf_file})"
+                _vk_set_conf() {
+                    local key="$1" val="$2"
+                    if grep -qE "^[[:space:]]*${key}[[:space:]]" "$conf_file"; then
+                        sed -i "s|^[[:space:]]*${key}[[:space:]].*|${key} ${val}|" "$conf_file"
+                    else
+                        printf '\n%s %s\n' "$key" "$val" >> "$conf_file"
+                    fi
+                }
+                _vk_set_conf port 47445
+                _vk_set_conf daemonize no
+                _vk_set_conf supervised systemd
+                _vk_set_conf bind "127.0.0.1 -::1"
+                _vk_set_conf dir /var/lib/valkey
+                _vk_set_conf logfile /var/log/valkey/valkey-server.log
+                unset -f _vk_set_conf
+                chown root:valkey "$conf_file" 2>/dev/null || true
+                chmod 0640 "$conf_file" 2>/dev/null || true
+                log_detail "Configured ${svc_name} (port 47445, daemonize no, supervised systemd in ${conf_file})"
 
                 # The apt install brings back valkey-server.service.
                 purge_legacy_valkey_units
@@ -2795,13 +2823,17 @@ phase_valkey() {
             fi
 
             ensure_valkey_data_dirs
+            chown -R valkey:valkey /var/lib/valkey /var/log/valkey 2>/dev/null || true
 
             # Both before the first start, so ValKey comes up authenticated.
             ensure_valkey_admin_password_set
             ensure_valkey_aclfile_configured
 
             systemctl enable "${svc_name}" 2>/dev/null || true
-            systemctl restart "${svc_name}" 2>/dev/null || systemctl start "${svc_name}" 2>/dev/null || true
+            if ! systemctl restart "${svc_name}" 2>/dev/null; then
+                log_warning "systemctl restart ${svc_name} returned non-zero:"
+                journalctl -u "${svc_name}" --no-pager -n 20 2>&1 | sed 's/^/    /' || true
+            fi
 
             if verify_valkey_admin_auth; then
                 VALKEY_RUNNING=true
@@ -2811,6 +2843,7 @@ phase_valkey() {
                 VALKEY_RUNNING=false
                 HAS_VALKEY=false
                 log_error "Valkey did not come up authenticated on port 47445"
+                journalctl -u "${svc_name}" --no-pager -n 25 2>&1 | sed 's/^/    /' || true
                 log_info "Inspect: sudo systemctl status ${svc_name} --no-pager"
                 log_info "Inspect: sudo journalctl -u ${svc_name} --no-pager -n 80"
                 log_info "Subsequent Phase 7 + Phase 9 + dashboard ACL will skip"
@@ -5214,6 +5247,16 @@ main() {
         done
         component_list=("${_filtered[@]}")
         log_info "Geodineum-COMMS excluded (--no-comms / wizard opt-out)"
+    fi
+
+    if [[ "$EXCLUDE_GCUBE" == "true" ]]; then
+        local _filtered=()
+        for _c in "${component_list[@]}"; do
+            [[ "$_c" == "gcube" ]] && continue
+            _filtered+=("$_c")
+        done
+        component_list=("${_filtered[@]}")
+        log_info "gCube child theme excluded (wizard: parent theme only)"
     fi
 
     local resolved
