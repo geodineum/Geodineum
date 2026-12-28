@@ -1932,10 +1932,14 @@ phase_prerequisites() {
         log_success "curl installed"
     fi
 
-    # Composer needs unzip.
+    # Composer needs unzip; gCore seed-manager-defaults & CLI helpers need jq.
     if ! command -v unzip &>/dev/null; then
         apt_update
         apt_install "unzip" unzip 2>/dev/null || true
+    fi
+    if ! command -v jq &>/dev/null && [[ "$HAS_APT" == "true" ]]; then
+        apt_update
+        apt_install "jq" jq 2>/dev/null || log_warning "jq install failed — gCore config seed requires jq"
     fi
 
     # ─── Rust/cargo (for gnode-daemon, MSRV >= 1.89.0) ────────
@@ -2513,10 +2517,9 @@ ensure_valkey_aclfile_configured() {
         return 0
     fi
 
-    umask 077
     local tmp
     tmp=$(/usr/bin/mktemp)
-    printf 'user default on >%s ~* &* +@all\n' "$admin_password" > "$tmp"
+    ( umask 077; printf 'user default on >%s ~* &* +@all\n' "$admin_password" > "$tmp" )
     /usr/bin/install -m 0640 -o valkey -g valkey "$tmp" "$acl_file"
     /usr/bin/rm -f "$tmp"
     log_detail "Wrote ${acl_file} with default user (admin password preserved)"
@@ -2557,8 +2560,7 @@ ensure_valkey_admin_password_set() {
         log_detail "Re-using existing ValKey admin password (${pwfile})"
     else
         password="$(openssl rand -base64 32 | tr -d '\n=+/' | cut -c1-40)"
-        umask 077
-        printf '%s' "$password" > "$pwfile"
+        ( umask 077; printf '%s' "$password" > "$pwfile" )
         chmod 0640 "$pwfile" 2>/dev/null || true
         chown "root:geodineum-creds" "$pwfile" 2>/dev/null || true
         log_success "Generated ValKey admin password at ${pwfile}"
@@ -2775,6 +2777,12 @@ phase_valkey() {
             fi
             export VALKEY_PKG="$valkey_pkg"
 
+            # Provide /usr/local/bin/redis-cli compatibility symlink when apt installed valkey-cli only.
+            if ! command -v redis-cli >/dev/null 2>&1 && command -v valkey-cli >/dev/null 2>&1; then
+                track_path_if_new /usr/local/bin/redis-cli
+                ln -sf "$(command -v valkey-cli)" /usr/local/bin/redis-cli 2>/dev/null || true
+            fi
+
             # After an earlier purge, a plain reinstall does not restore the conffile.
             if [[ "$valkey_pkg" =~ ^valkey(-server)?$ ]] \
                     && [[ ! -f /etc/valkey/valkey.conf ]] \
@@ -2944,8 +2952,7 @@ provision_daemon_acl() {
         password="$(cat "$cred_file")"
     else
         password="$(openssl rand -base64 32 | tr -d '\n=+/' | cut -c1-40)"
-        umask 077
-        printf '%s' "$password" > "$cred_file"
+        ( umask 077; printf '%s' "$password" > "$cred_file" )
         chmod 0640 "$cred_file" 2>/dev/null || true
         chown "gnode:geodineum-creds" "$cred_file" 2>/dev/null || true
         log_success "Generated gnode_daemon credential at ${cred_file}"
@@ -3013,8 +3020,7 @@ provision_replica_acl() {
         password="$(cat "$cred_file")"
     else
         password="$(openssl rand -base64 32 | tr -d '\n=+/' | cut -c1-40)"
-        umask 077
-        printf '%s' "$password" > "$cred_file"
+        ( umask 077; printf '%s' "$password" > "$cred_file" )
         chmod 0640 "$cred_file" 2>/dev/null || true
         chown "gnode:geodineum-creds" "$cred_file" 2>/dev/null || true
         log_success "Generated gnode_replica credential at ${cred_file}"
@@ -3063,8 +3069,7 @@ provision_comms_acl() {
         password="$(cat "$cred_file")"
     else
         password="$(openssl rand -base64 32 | tr -d '\n=+/' | cut -c1-40)"
-        umask 077
-        printf '%s' "$password" > "$cred_file"
+        ( umask 077; printf '%s' "$password" > "$cred_file" )
         log_success "Generated geodineum_comms credential at ${cred_file}"
     fi
     chmod 0640 "$cred_file" 2>/dev/null || true
@@ -3186,8 +3191,7 @@ provision_dashboard_acl() {
         password="$(cat "$cred_file")"
     else
         password="$(openssl rand -base64 32 | tr -d '\n=+/' | cut -c1-40)"
-        umask 077
-        printf '%s' "$password" > "$cred_file"
+        ( umask 077; printf '%s' "$password" > "$cred_file" )
         chmod 0640 "$cred_file" 2>/dev/null || true
         chown "gnode:geodineum-dash" "$cred_file" 2>/dev/null || true
         log_success "Generated geodineum_dashboard credential at ${cred_file}"
@@ -3478,6 +3482,7 @@ install_self_to_opt() {
                 fi
             fi
             chown -R root:geodineum "$target" 2>/dev/null || true
+            chmod -R g+rX "$target" 2>/dev/null || true
             log_success "Installer deployed at ${target}"
             return 0
         fi
@@ -3499,6 +3504,7 @@ install_self_via_rsync() {
     mkdir -p "$target"
     rsync -a --exclude=".git" --delete "${source}/" "${target}/"
     chown -R root:geodineum "$target" 2>/dev/null || true
+    chmod -R g+rX "$target" 2>/dev/null || true
     log_success "Installer rsync'd to ${target}"
     return 0
 }
@@ -3720,6 +3726,7 @@ ensure_bootstrap_loader_installed() {
         log_warning "bootstrap-loader.sh source not found at ${LIB_DIR}/bootstrap-loader.sh"
         return 1
     fi
+    track_path_if_new /usr/local/lib/geodineum
     install -d -m 0755 -o root -g root /usr/local/lib/geodineum
 
     install -m 0755 -o root -g root \
@@ -4733,6 +4740,8 @@ phase_functions() {
             if GNODE_REDIS_AUTH_FILE="$daemon_pass_file" \
                VALKEY_USER="gnode_daemon" \
                VALKEY_PORT="${VALKEY_PORT:-47445}" \
+               GNODE_TOPOLOGY_NAMESPACE="${GNODE_TOPOLOGY_NAMESPACE:-geodineum}" \
+               GNODE_HORON_DIR="/var/lib/geodineum/horon" \
                "$daemon_bin" register-tools --tier tool; then
                 log_success "Ecosystem components registered on the one topology (shape 2)"
             else
@@ -5369,10 +5378,17 @@ main() {
                 local admin_pw_file="${CREDENTIALS_DIR:-/etc/geodineum/credentials}/valkey_admin.password"
                 [[ -r "$admin_pw_file" ]] || admin_pw_file="${CREDENTIALS_DIR:-/etc/geodineum/credentials}/valkey.password"
                 if [[ -r "$admin_pw_file" ]]; then
-                    VALKEY_PORT="${VALKEY_PORT:-47445}" \
+                    local _seed_out=""
+                    if _seed_out=$(VALKEY_PORT="${VALKEY_PORT:-47445}" \
                         VALKEY_PASSWORD_FILE="$admin_pw_file" \
-                        bash "$seed_script" 2>&1 | grep -E '✓|·|Done' | head -20
-                    log_success "gCore manager defaults seeded"
+                        bash "$seed_script" 2>&1); then
+                        printf '%s\n' "$_seed_out" | grep -E '✓|·|Done' | head -20 || true
+                        log_success "gCore manager defaults seeded"
+                    else
+                        log_error "gCore manager defaults seed failed:"
+                        printf '%s\n' "$_seed_out" | tail -n 20 | sed 's/^/    /'
+                        exit 1
+                    fi
                 fi
             fi
         fi
