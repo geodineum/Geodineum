@@ -6,8 +6,8 @@
 #
 # Usage:
 #   sudo ./install.sh                              # Interactive setup wizard
-#   sudo ./install.sh --profile minimal            # Smaller component set
-#   sudo ./install.sh --components gcore,gcube     # Install specific components
+#   sudo ./install.sh --profile minimal            # Lightweight client/framework set
+#   sudo ./install.sh --components gcore,gnode-client  # Install specific components
 #   sudo ./install.sh --dry-run                    # Preview without changes
 #   sudo ./install.sh --yes                        # Non-interactive
 #
@@ -72,7 +72,6 @@ COMPONENTS=""
 # Optional even in the standard profile: a joining node may get notifications from elsewhere.
 WITH_COMMS=true
 COMMS_EXPLICIT=false
-EXCLUDE_GCUBE=false
 SITE_DOMAIN=""
 SITE_THEME=""
 SITE_ENV=""
@@ -370,8 +369,8 @@ usage() {
     echo "  --deploy-tier <tier>    web, full, compute, replica, admin, comms, or vault (join constellation)"
     echo "  --master-ip <ip>        Constellation master's VPN IP (with --deploy-tier; e.g. 10.66.0.1)"
     echo "  --join <bundle>         Join the constellation whose master ran 'geodineum node add' (the file it wrote)"
-    echo "  --site <domain>         Deploy a WordPress site after install"
-    echo "  --theme <name>          Child theme: gcube (default)"
+    echo "  --site <domain>         (Legacy/retired) Deploy a WordPress site after install"
+    echo "  --theme <name>          (Legacy/retired) WordPress child theme (e.g. gcube)"
     echo "  --env <environment>     DTAP: testing, staging, acceptance, production (default: the site's recorded one; a new site: testing)"
     echo "  --dry-run               Preview without making changes"
     echo "  --skip-build            Skip compilation (use existing binaries)"
@@ -389,8 +388,8 @@ usage() {
     echo "  GEODINEUM_BRANCH        Same as --branch (env-var form)"
     echo ""
     echo "Profiles:"
-    echo "  minimal     WordPress themes + gCore framework (no daemon)"
-    echo "  standard    Full stack: daemon + ValKey + framework + themes + notifications + backup"
+    echo "  minimal     Client & framework only: gNode-Client + gCore (no daemon)"
+    echo "  standard    Full stack: ValKey + gNode daemon + gNode-Client + gCore + COMMS + BAK"
     echo "  compute     gNode daemon only — no web server, PHP, or database"
     echo "  comms       Dedicated SMTP/DKIM/Telegram relay: gNode daemon + Geodineum-COMMS (no web/DB)"
     echo "  vault       Dedicated archive/backup/Horon mirror: gNode daemon + Geodineum-BAK (no web/DB)"
@@ -546,8 +545,8 @@ get_deps() {
 
 get_profile_components() {
     case "$1" in
-        minimal)    echo "gnode-client gcore gtemplate-wp" ;;
-        standard)   echo "gnode-daemon gnode-client gcore gtemplate-wp gcube geodineum-comms geodineum-bak" ;;
+        minimal)    echo "gnode-client gcore" ;;
+        standard)   echo "gnode-daemon gnode-client gcore geodineum-comms geodineum-bak" ;;
         compute)    echo "gnode-daemon" ;;
         comms)      echo "gnode-daemon geodineum-comms" ;;
         vault)      echo "gnode-daemon geodineum-bak" ;;
@@ -1652,12 +1651,12 @@ phase_selection() {
     echo ""
     echo -e "  ${BOLD}Step 2: What to install?${NC}"
     echo ""
-    echo -e "    ${BOLD}1) Standard${NC}       All Chapter 1 components ${GREEN}<- recommended${NC}"
-    echo -e "       ${DIM}ValKey + gNode daemon + gCore + gTemplate + gCube + COMMS + BAK${NC}"
-    echo -e "       ${DIM}Everything you need to deploy geometric WordPress sites${NC}"
+    echo -e "    ${BOLD}1) Standard${NC}       Full constellation stack ${GREEN}<- recommended${NC}"
+    echo -e "       ${DIM}ValKey + gNode daemon + gNode-Client + gCore + COMMS + BAK${NC}"
+    echo -e "       ${DIM}Core Geodineum infrastructure, notifications, and backups${NC}"
     echo ""
-    echo -e "    ${BOLD}2) Minimal${NC}        Theme + framework only (no daemon)"
-    echo -e "       ${DIM}gCore + gTemplate + gNode-Client — lightweight mode${NC}"
+    echo -e "    ${BOLD}2) Minimal${NC}        Client & framework only (no daemon)"
+    echo -e "       ${DIM}gCore + gNode-Client — lightweight mode${NC}"
     echo ""
     echo -e "    ${BOLD}3) Custom${NC}         Choose individual components"
     echo -e "       ${DIM}Select exactly what you need${NC}"
@@ -1677,29 +1676,9 @@ phase_selection() {
             ;;
         *)
             PROFILE="standard"
-            log_info "Selected: standard (all Chapter 1 components)"
+            log_info "Selected: standard (full constellation stack)"
             ;;
     esac
-
-    # ─── Child Theme ───────────────────────────────────────────
-
-    if [[ -z "$SITE_THEME" ]] && [[ "$PROFILE" == "standard" || "$PROFILE" == "minimal" ]]; then
-        echo ""
-        echo -e "  ${BOLD}Include a child theme?${NC}"
-        echo ""
-        echo -e "    ${BOLD}1) gcube${NC}       CSS 3D cube (6 faces)"
-        echo -e "    ${BOLD}2) none${NC}        Parent theme only (gTemplate)"
-        echo ""
-
-        local theme_choice
-        read -p "  Select theme [1-2, default: 1]: " -n 1 theme_choice
-        echo ""
-
-        case "${theme_choice:-1}" in
-            2) EXCLUDE_GCUBE=true ;;
-            *) COMPONENTS="${COMPONENTS:+${COMPONENTS},}gcube" ;;
-        esac
-    fi
 
     # ─── Notification daemon (optional, even in standard) ──────
     if [[ "$PROFILE" == "standard" ]] && [[ "$COMMS_EXPLICIT" != "true" ]]; then
@@ -1727,8 +1706,6 @@ wizard_custom_selection() {
         "gnode-daemon|Geometric topology engine + stream processor"
         "gnode-client|PHP client library for gNode"
         "gcore|Manager-of-managers PHP framework"
-        "gtemplate-wp|WordPress parent theme"
-        "gcube|WordPress child theme (3D cube)"
         "geodineum-comms|Notification daemon (email, Telegram)"
         "geodineum-bak|Backup and log rotation"
     )
@@ -5256,16 +5233,6 @@ main() {
         done
         component_list=("${_filtered[@]}")
         log_info "Geodineum-COMMS excluded (--no-comms / wizard opt-out)"
-    fi
-
-    if [[ "$EXCLUDE_GCUBE" == "true" ]]; then
-        local _filtered=()
-        for _c in "${component_list[@]}"; do
-            [[ "$_c" == "gcube" ]] && continue
-            _filtered+=("$_c")
-        done
-        component_list=("${_filtered[@]}")
-        log_info "gCube child theme excluded (wizard: parent theme only)"
     fi
 
     local resolved
