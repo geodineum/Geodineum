@@ -8,13 +8,14 @@ set -euo pipefail
 # Credential files are referenced by path only, never printed.
 #
 # Usage:
-#   sudo ./uninstall.sh [--dry-run] [--keep-data] [--keep-users] [--quiet]
+#   sudo ./uninstall.sh [--dry-run] [--yes] [--keep-data] [--keep-users] [--keep-wireguard] [--quiet]
 #
 # Examples:
 #   sudo ./uninstall.sh --dry-run      # preview
 #   sudo ./uninstall.sh                # delete (with prompts)
-#   sudo ./uninstall.sh --quiet --keep-data
-#                                      # unattended, keeping ValKey data
+#   sudo ./uninstall.sh --yes          # unattended full clean removal
+#   sudo ./uninstall.sh --yes --keep-data
+#                                      # unattended, keeping ValKey & Horon data
 # =============================================================================
 
 # =============================================================================
@@ -56,7 +57,8 @@ fi
 # =============================================================================
 
 DRY_RUN="false"       # commit by default; pass --dry-run to preview
-KEEP_DATA="false"     # preserve /var/lib/valkey
+YES_MODE="false"      # pass --yes / -y to auto-confirm destructive prompts
+KEEP_DATA="false"     # preserve /var/lib/valkey and /var/lib/geodineum
 KEEP_USERS="false"    # preserve geodineum groups + service users
 KEEP_WIREGUARD="false" # preserve wg-geodineum tunnel & /etc/wireguard/wg-geodineum.*
 INSTALL_ROOT="${GEODINEUM_ROOT:-/opt/geodineum}"
@@ -92,7 +94,8 @@ Geodineum uninstaller — symmetric inverse of install.sh.
 
 Options:
   --dry-run             Preview actions without deleting.
-  --keep-data           Preserve /var/lib/valkey (skip data deletion prompt).
+  --yes, -y             Non-interactive: auto-confirm removal prompts (skips optional backup snapshot).
+  --keep-data           Preserve /var/lib/valkey and /var/lib/geodineum (skip data deletion prompt).
   --keep-users          Preserve geodineum groups + service users.
   --keep-wireguard      Preserve wg-geodineum WireGuard tunnel & /etc/wireguard/wg-geodineum.*.
   --install-root <dir>  Component install root (default: ${GEODINEUM_ROOT:-/opt/geodineum}).
@@ -102,7 +105,7 @@ Options:
 Safety:
   Default mode is COMMIT (actually delete). Pass --dry-run to preview only.
   Active geodineum systemd units are stopped automatically.
-  Always prompts before deleting /var/lib/valkey unless --keep-data.
+  Always prompts before deleting /var/lib/valkey unless --keep-data or --yes.
 
 Exit codes:
   0   success (or dry-run completed cleanly)
@@ -124,6 +127,9 @@ confirm() {
     if [[ "$DRY_RUN" == "true" ]]; then
         log_dry "prompt: ${prompt} (auto-NO in dry-run)"
         return 1
+    fi
+    if [[ "$YES_MODE" == "true" ]]; then
+        return 0
     fi
     local hint="[y/N]"
     [[ "$default" == "y" ]] && hint="[Y/n]"
@@ -152,6 +158,7 @@ parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --dry-run)        DRY_RUN="true"; shift ;;
+            --yes|-y)         YES_MODE="true"; shift ;;
             --keep-data)      KEEP_DATA="true"; shift ;;
             --keep-users)     KEEP_USERS="true"; shift ;;
             --keep-wireguard) KEEP_WIREGUARD="true"; shift ;;
@@ -450,43 +457,54 @@ phase_etc_geodineum() {
 }
 
 # =============================================================================
-# Phase 5: /var/lib/valkey (with backup-snapshot prompt)
+# Phase 5: /var/lib/valkey & /var/lib/geodineum (persistent state)
 # =============================================================================
 
 phase_valkey_data() {
-    log_step "Phase 5/9 — /var/lib/valkey (data)"
+    log_step "Phase 5/9 — /var/lib/valkey & /var/lib/geodineum (persistent data)"
 
-    # valkey.conf `dir`, which also holds the aclfile
+    # valkey.conf `dir` (also holds users.acl) + gnode-daemon Horon state dir
     local data_dir="/var/lib/valkey"
-    if [[ ! -d "$data_dir" ]]; then
-        log_info "${data_dir} already absent."
-        return 0
-    fi
+    local geod_state_dir="/var/lib/geodineum"
 
     if [[ "$KEEP_DATA" == "true" ]]; then
-        log_info "--keep-data passed — preserving ${data_dir}"
+        log_info "--keep-data passed — preserving ${data_dir} and ${geod_state_dir}"
         return 0
     fi
 
-    log_warning "About to delete ValKey persistent data at ${data_dir}"
-    local sz
-    sz=$(/usr/bin/du -sh "$data_dir" 2>/dev/null | /usr/bin/awk '{print $1}' || echo "unknown")
-    log_info "Approximate size: ${sz}"
+    if [[ ! -d "$data_dir" ]]; then
+        log_info "${data_dir} already absent."
+    else
+        log_warning "About to delete ValKey persistent data at ${data_dir}"
+        local sz
+        sz=$(/usr/bin/du -sh "$data_dir" 2>/dev/null | /usr/bin/awk '{print $1}' || echo "unknown")
+        log_info "Approximate size: ${sz}"
 
-    if [[ "$DRY_RUN" == "false" ]] && confirm "Snapshot ${data_dir} to /var/backups/valkey-uninstall-$(/usr/bin/date +%Y%m%d-%H%M%S).tar.gz first?" y; then
-        local snapshot="/var/backups/valkey-uninstall-$(/usr/bin/date +%Y%m%d-%H%M%S).tar.gz"
-        /usr/bin/mkdir -p /var/backups
-        /usr/bin/tar -czf "$snapshot" -C / "var/lib/valkey" 2>/dev/null || {
-            log_error "Snapshot failed — aborting. ${data_dir} preserved."
-            exit 1
-        }
-        log_success "Snapshot saved: ${snapshot}"
+        if [[ "$DRY_RUN" == "false" && "$YES_MODE" != "true" ]] && confirm "Snapshot ${data_dir} to /var/backups/valkey-uninstall-$(/usr/bin/date +%Y%m%d-%H%M%S).tar.gz first?" y; then
+            local snapshot="/var/backups/valkey-uninstall-$(/usr/bin/date +%Y%m%d-%H%M%S).tar.gz"
+            /usr/bin/mkdir -p /var/backups
+            /usr/bin/tar -czf "$snapshot" -C / "var/lib/valkey" 2>/dev/null || {
+                log_error "Snapshot failed — aborting. ${data_dir} preserved."
+                exit 1
+            }
+            log_success "Snapshot saved: ${snapshot}"
+        fi
+
+        if [[ "$DRY_RUN" == "true" ]] || confirm "Proceed with ${data_dir} deletion?"; then
+            do_or_dry "rm -rf ${data_dir}" /usr/bin/rm -rf "$data_dir"
+        else
+            log_info "Skipped ${data_dir} deletion (operator declined)."
+        fi
     fi
 
-    if [[ "$DRY_RUN" == "true" ]] || confirm "Proceed with ${data_dir} deletion?"; then
-        do_or_dry "rm -rf ${data_dir}" /usr/bin/rm -rf "$data_dir"
+    if [[ ! -d "$geod_state_dir" ]]; then
+        log_info "${geod_state_dir} already absent."
     else
-        log_info "Skipped ${data_dir} deletion (operator declined)."
+        if [[ "$DRY_RUN" == "true" ]] || confirm "Proceed with ${geod_state_dir} (Horon state) deletion?" y; then
+            do_or_dry "rm -rf ${geod_state_dir}" /usr/bin/rm -rf "$geod_state_dir"
+        else
+            log_info "Skipped ${geod_state_dir} deletion (operator declined)."
+        fi
     fi
 }
 
@@ -717,10 +735,16 @@ phase_web_and_system_cleanup() {
         fi
     fi
 
-    # 6. Centralized logs & cache directories
+    # 6. Centralized logs & cache directories (+ PHP-FPM geodineum slowlogs)
     for d in /var/log/geodineum /var/cache/geodineum; do
         if [[ -d "$d" ]]; then
             do_or_dry "rm -rf ${d}" /usr/bin/rm -rf "$d"
+        fi
+    done
+    local slowlog_file
+    for slowlog_file in /var/log/php*-fpm-geodineum-slow.log; do
+        if [[ -f "$slowlog_file" ]]; then
+            do_or_dry "rm ${slowlog_file}" /usr/bin/rm -f "$slowlog_file"
         fi
     done
 }
@@ -768,6 +792,10 @@ phase_users_group() {
         gnode
         geodineum
     )
+    # Remove leftover empty `valkey` group too if the `valkey` user was already deleted
+    if ! /usr/bin/getent passwd valkey >/dev/null 2>&1; then
+        geod_groups+=("valkey")
+    fi
     local detach_users=("www-data")
     if [[ -n "${DEPLOY_USER_CACHED:-}" ]]; then
         detach_users+=("${DEPLOY_USER_CACHED}")

@@ -123,6 +123,9 @@ HAS_GIT=false
 HAS_PHP=false
 HAS_COMPOSER=false
 HAS_CARGO=false
+HAS_CARGO_MSRV=false
+RUSTC_VERSION=""
+MIN_RUST_VERSION="1.89.0"
 HAS_APACHE=false
 HAS_MYSQL=false
 HAS_VALKEY=false
@@ -799,6 +802,13 @@ SSHEOF
 # PHASE 1: System Detection
 # =============================================================================
 
+# True when semver $1 >= $2 (uses sort -V).
+_version_ge() {
+    local have="$1" need="$2"
+    [[ -n "$have" && -n "$need" ]] || return 1
+    [[ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -n1)" == "$need" ]]
+}
+
 phase_detection() {
     log_step "Phase 1/10: System Detection"
 
@@ -837,24 +847,46 @@ phase_detection() {
         log_warning "Composer not found"
     fi
 
-    local cargo_bin=""
-    if command -v cargo &>/dev/null; then
-        cargo_bin="cargo"
-    else
-        # Under sudo, cargo is in the calling user's home, not root's.
-        local real_user="${SUDO_USER:-}"
-        if [[ -n "$real_user" ]]; then
-            local real_home
-            real_home=$(getent passwd "$real_user" 2>/dev/null | cut -d: -f6)
-            if [[ -x "${real_home}/.cargo/bin/cargo" ]]; then
-                cargo_bin="${real_home}/.cargo/bin/cargo"
-                export PATH="${real_home}/.cargo/bin:${PATH}"
-            fi
+    local cargo_bin="" rustc_bin=""
+    local _build_user="${DEPLOY_USER:-${SUDO_USER:-}}"
+    local _build_home=""
+    if [[ -n "$_build_user" ]]; then
+        _build_home=$(getent passwd "$_build_user" 2>/dev/null | cut -d: -f6)
+    fi
+    # Prefer the actual build user's rustup toolchain over system /usr/bin (Ubuntu apt ships rustc 1.75).
+    if [[ -n "$_build_home" && -x "${_build_home}/.cargo/bin/cargo" ]]; then
+        cargo_bin="${_build_home}/.cargo/bin/cargo"
+        rustc_bin="${_build_home}/.cargo/bin/rustc"
+        export PATH="${_build_home}/.cargo/bin:${PATH}"
+    elif [[ -n "${SUDO_USER:-}" ]]; then
+        local real_home
+        real_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)
+        if [[ -x "${real_home}/.cargo/bin/cargo" ]]; then
+            cargo_bin="${real_home}/.cargo/bin/cargo"
+            rustc_bin="${real_home}/.cargo/bin/rustc"
+            export PATH="${real_home}/.cargo/bin:${PATH}"
         fi
+    fi
+    if [[ -z "$cargo_bin" ]] && command -v cargo &>/dev/null; then
+        cargo_bin="$(command -v cargo)"
+        rustc_bin="$(command -v rustc 2>/dev/null || true)"
     fi
     if [[ -n "$cargo_bin" ]]; then
         HAS_CARGO=true
-        log_success "cargo $($cargo_bin --version 2>/dev/null </dev/null | awk '{print $2}')"
+        local cargo_ver
+        cargo_ver=$($cargo_bin --version 2>/dev/null </dev/null | awk '{print $2}')
+        if [[ -n "$rustc_bin" && -x "$rustc_bin" ]]; then
+            RUSTC_VERSION=$($rustc_bin --version 2>/dev/null </dev/null | awk '{print $2}')
+        elif command -v rustc &>/dev/null; then
+            RUSTC_VERSION=$(rustc --version 2>/dev/null </dev/null | awk '{print $2}')
+        fi
+        if _version_ge "$RUSTC_VERSION" "$MIN_RUST_VERSION"; then
+            HAS_CARGO_MSRV=true
+            log_success "cargo ${cargo_ver:-unknown} / rustc ${RUSTC_VERSION} (>= ${MIN_RUST_VERSION} OK)"
+        else
+            HAS_CARGO_MSRV=false
+            log_warning "cargo ${cargo_ver:-unknown} / rustc ${RUSTC_VERSION:-unknown} is older than required ${MIN_RUST_VERSION} (will install/update rustup in Phase 3)"
+        fi
     else
         log_warning "Rust/cargo not found"
     fi
@@ -1677,38 +1709,88 @@ phase_prerequisites() {
         apt_install "unzip" unzip 2>/dev/null || true
     fi
 
-    # ─── Rust/cargo (for gnode-daemon) ───────────────────────
+    # ─── Rust/cargo (for gnode-daemon, MSRV >= 1.89.0) ────────
 
-    if needs_daemon "${resolved[@]}" && [[ "$HAS_CARGO" != "true" ]] && [[ "$SKIP_BUILD" != "true" ]]; then
-        log_info "Rust/cargo needed for gNode daemon"
-        if [[ "$DRY_RUN" == "true" ]]; then
-            log_dry "Install Rust via rustup"
-        elif confirm "Install Rust toolchain via rustup?"; then
-            local real_user="${SUDO_USER:-}"
-            if [[ -z "$real_user" ]] || [[ "$real_user" == "root" ]]; then
-                real_user="root"
-            fi
-            local real_home
-            real_home=$(getent passwd "$real_user" | cut -d: -f6)
-            if [[ -z "$real_home" ]]; then
-                log_error "Cannot determine home directory for user '${real_user}'"
-                log_info "Install Rust manually: https://rustup.rs"
+    if needs_daemon "${resolved[@]}" && [[ "$SKIP_BUILD" != "true" ]]; then
+        # Phase 6 builds as DEPLOY_USER, so rustup must live in DEPLOY_USER's home.
+        local rust_user="${DEPLOY_USER:-${SUDO_USER:-root}}"
+        [[ -z "$rust_user" ]] && rust_user="root"
+        local rust_home
+        rust_home=$(getent passwd "$rust_user" 2>/dev/null | cut -d: -f6)
+
+        local _need_rust_install=false
+        local _have_user_rustup=false
+        local _user_rustc_ver=""
+        if [[ -n "$rust_home" && -x "${rust_home}/.cargo/bin/rustc" ]]; then
+            _user_rustc_ver=$("${rust_home}/.cargo/bin/rustc" --version 2>/dev/null </dev/null | awk '{print $2}')
+            [[ -x "${rust_home}/.cargo/bin/rustup" ]] && _have_user_rustup=true
+            if _version_ge "$_user_rustc_ver" "$MIN_RUST_VERSION"; then
+                HAS_CARGO=true
+                HAS_CARGO_MSRV=true
+                export PATH="${rust_home}/.cargo/bin:${PATH}"
             else
-                sudo -u "$real_user" bash -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y' || {
-                    log_error "Rust installation failed"
-                    log_info "Install manually: https://rustup.rs"
-                    exit 1
-                }
-                export PATH="${real_home}/.cargo/bin:${PATH}"
-                if command -v cargo &>/dev/null; then
-                    HAS_CARGO=true
-                    log_success "Rust installed: $(cargo --version 2>/dev/null | awk '{print $2}')"
+                _need_rust_install=true
+            fi
+        elif [[ "$HAS_CARGO_MSRV" != "true" ]]; then
+            _need_rust_install=true
+        fi
+
+        if [[ "$_need_rust_install" == "true" ]]; then
+            if [[ "$_have_user_rustup" == "true" ]]; then
+                log_info "Updating Rust toolchain for '${rust_user}' via rustup (have ${_user_rustc_ver:-unknown}, need >= ${MIN_RUST_VERSION})"
+                if [[ "$DRY_RUN" == "true" ]]; then
+                    log_dry "sudo -H -u ${rust_user} ${rust_home}/.cargo/bin/rustup update stable"
+                elif confirm "Update Rust toolchain for '${rust_user}' via rustup?"; then
+                    sudo -H -u "$rust_user" "${rust_home}/.cargo/bin/rustup" update stable || {
+                        log_error "rustup update failed for '${rust_user}'"
+                        exit 1
+                    }
+                    export PATH="${rust_home}/.cargo/bin:${PATH}"
+                    _user_rustc_ver=$("${rust_home}/.cargo/bin/rustc" --version 2>/dev/null </dev/null | awk '{print $2}')
+                    if _version_ge "$_user_rustc_ver" "$MIN_RUST_VERSION"; then
+                        HAS_CARGO=true
+                        HAS_CARGO_MSRV=true
+                        log_success "Rust updated for ${rust_user}: rustc ${_user_rustc_ver}"
+                    else
+                        log_error "rustc ${_user_rustc_ver:-unknown} still below required ${MIN_RUST_VERSION}"
+                        exit 1
+                    fi
                 else
-                    log_warning "Rust installed but cargo not in PATH — you may need to re-login"
+                    log_warning "Skipping Rust update — daemon build requires rustc >= ${MIN_RUST_VERSION}"
+                fi
+            else
+                log_info "Rust/cargo >= ${MIN_RUST_VERSION} needed for gNode daemon (build user: ${rust_user})"
+                if [[ "$DRY_RUN" == "true" ]]; then
+                    log_dry "Install Rust stable via rustup for ${rust_user}"
+                elif confirm "Install Rust toolchain (>= ${MIN_RUST_VERSION}) via rustup for '${rust_user}'?"; then
+                    if [[ -z "$rust_home" ]]; then
+                        log_error "Cannot determine home directory for user '${rust_user}'"
+                        log_info "Install Rust manually: https://rustup.rs"
+                        exit 1
+                    else
+                        sudo -H -u "$rust_user" bash -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable' || {
+                            log_error "Rust installation failed"
+                            log_info "Install manually: https://rustup.rs"
+                            exit 1
+                        }
+                        export PATH="${rust_home}/.cargo/bin:${PATH}"
+                        if [[ -x "${rust_home}/.cargo/bin/cargo" ]]; then
+                            HAS_CARGO=true
+                            _user_rustc_ver=$("${rust_home}/.cargo/bin/rustc" --version 2>/dev/null </dev/null | awk '{print $2}')
+                            if _version_ge "$_user_rustc_ver" "$MIN_RUST_VERSION"; then
+                                HAS_CARGO_MSRV=true
+                                log_success "Rust installed for ${rust_user}: rustc ${_user_rustc_ver}"
+                            else
+                                log_warning "Installed rustc ${_user_rustc_ver:-unknown} < ${MIN_RUST_VERSION}"
+                            fi
+                        else
+                            log_warning "Rust installed but ${rust_home}/.cargo/bin/cargo not found"
+                        fi
+                    fi
+                else
+                    log_warning "Skipping Rust — daemon won't build. Use --skip-build to use existing binary."
                 fi
             fi
-        else
-            log_warning "Skipping Rust — daemon won't build. Use --skip-build to use existing binary."
         fi
     fi
 
@@ -4273,6 +4355,13 @@ phase_services() {
                 systemctl enable geodineum-comms 2>/dev/null && \
                     log_success "geodineum-comms service enabled" || \
                     log_warning "Could not enable geodineum-comms service"
+                if [[ -r /etc/geodineum/credentials/valkey_comms.password ]]; then
+                    if systemctl restart geodineum-comms 2>/dev/null; then
+                        log_success "geodineum-comms service started"
+                    else
+                        log_warning "geodineum-comms did not start yet (inspect: sudo journalctl -u geodineum-comms -n 40)"
+                    fi
+                fi
             else
                 log_info "COMMS service file not found — install manually"
             fi

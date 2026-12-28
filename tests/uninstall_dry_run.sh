@@ -164,6 +164,29 @@ else
 fi
 
 # =============================================================================
+# Test 8: --yes flag and /var/lib/geodineum symmetry
+# =============================================================================
+
+note "Test 8: --yes flag & /var/lib/geodineum symmetry"
+
+if /usr/bin/bash "$UNINSTALL_SH" --yes --help >/tmp/uninstall_yes.out 2>&1; then
+    if /usr/bin/grep -q -- "--yes, -y" /tmp/uninstall_yes.out; then
+        pass "--yes flag accepted and documented in --help"
+    else
+        fail "--yes flag missing from --help output"
+    fi
+else
+    fail "--yes --help exit code != 0"
+fi
+/usr/bin/rm -f /tmp/uninstall_yes.out
+
+if /usr/bin/grep -q '/var/lib/geodineum' "$UNINSTALL_SH"; then
+    pass "/var/lib/geodineum (Horon state dir) handled symmetrically in uninstall.sh"
+else
+    fail "/var/lib/geodineum missing from uninstall.sh"
+fi
+
+# =============================================================================
 # Summary
 # =============================================================================
 
