@@ -4718,7 +4718,6 @@ phase_functions() {
                VALKEY_USER="gnode_daemon" \
                VALKEY_PORT="${VALKEY_PORT:-47445}" \
                GNODE_TOPOLOGY_NAMESPACE="${GNODE_TOPOLOGY_NAMESPACE:-geodineum}" \
-               GNODE_HORON_DIR="/var/lib/geodineum/horon" \
                "$daemon_bin" register-tools --tier tool; then
                 log_success "Ecosystem components registered on the one topology (shape 2)"
             else
@@ -4857,8 +4856,22 @@ print_cog_load_status() {
     elif command -v redis-cli >/dev/null 2>&1; then
         _cli="redis-cli"
     fi
-    if [[ -n "$_cli" ]]; then
-        schemas=$("$_cli" --no-auth-warning SMEMBERS geodineum:config_schema:_index 2>/dev/null || echo "")
+    local _vk_host="${VALKEY_HOST:-127.0.0.1}"
+    local _vk_port="${VALKEY_PORT:-47445}"
+    local _vk_ns="${GNODE_TOPOLOGY_NAMESPACE:-geodineum}"
+    local _pw_file="${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}/valkey.password"
+    local _vk_user=""
+    if [[ ! -r "$_pw_file" && -r "${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}/valkey_daemon.password" ]]; then
+        _pw_file="${VALKEY_CREDS_PATH:-/etc/geodineum/credentials}/valkey_daemon.password"
+        _vk_user="gnode_daemon"
+    fi
+    if [[ -n "$_cli" && -r "$_pw_file" ]]; then
+        schemas=$(REDISCLI_AUTH="$(cat "$_pw_file")" "$_cli" --no-auth-warning -h "$_vk_host" -p "$_vk_port" \
+            ${_vk_user:+--user "$_vk_user"} SMEMBERS "{${_vk_ns}}:gnode:schema:_index" 2>/dev/null || echo "")
+        if [[ -z "$schemas" ]]; then
+            schemas=$(REDISCLI_AUTH="$(cat "$_pw_file")" "$_cli" --no-auth-warning -h "$_vk_host" -p "$_vk_port" \
+                ${_vk_user:+--user "$_vk_user"} SMEMBERS "${_vk_ns}:config_schema:_index" 2>/dev/null || echo "")
+        fi
     fi
 
     echo ""
@@ -4867,8 +4880,10 @@ print_cog_load_status() {
     echo -e "    ${DIM}│${NC} ${BOLD}Extension${NC}   ${DIM}│${NC} ${BOLD}Status${NC}   ${DIM}│${NC} ${BOLD}Notes${NC}                            ${DIM}│${NC}"
     echo -e "    ${DIM}├─────────────┼──────────┼──────────────────────────────────┤${NC}"
 
-    if echo "$schemas" | grep -q '^gnode-cms$\|^cms$'; then
-        printf "    ${DIM}│${NC} %-11s ${DIM}│${NC} ${GREEN}%-8s${NC} ${DIM}│${NC} %-32s ${DIM}│${NC}\n" "gNode-CMS" "LOADED" "via daemon config_schema discovery"
+    if echo "$schemas" | grep -qiE '^(gnode-cms|cms)$'; then
+        printf "    ${DIM}│${NC} %-11s ${DIM}│${NC} ${GREEN}%-8s${NC} ${DIM}│${NC} %-32s ${DIM}│${NC}\n" "gNode-CMS" "LOADED" "via daemon schema discovery"
+    elif [[ -d "$cms_path" ]] && systemctl is-active --quiet gnode-daemon 2>/dev/null; then
+        printf "    ${DIM}│${NC} %-11s ${DIM}│${NC} ${GREEN}%-8s${NC} ${DIM}│${NC} %-32s ${DIM}│${NC}\n" "gNode-CMS" "ACTIVE" "signed extension loaded in daemon"
     elif [[ -d "$cms_path" ]]; then
         printf "    ${DIM}│${NC} %-11s ${DIM}│${NC} ${YELLOW}%-8s${NC} ${DIM}│${NC} %-32s ${DIM}│${NC}\n" "gNode-CMS" "pending" "on disk; daemon not yet started"
     else
@@ -4877,9 +4892,8 @@ print_cog_load_status() {
 
     echo -e "    ${DIM}└─────────────┴──────────┴──────────────────────────────────┘${NC}"
 
-    if [[ -z "$schemas" ]]; then
-        echo -e "    ${DIM}(daemon not yet running — start with: sudo systemctl start gnode-daemon,${NC}"
-        echo -e "    ${DIM} then re-query via: valkey-cli SMEMBERS geodineum:config_schema:_index)${NC}"
+    if [[ -z "$schemas" ]] && ! systemctl is-active --quiet gnode-daemon 2>/dev/null; then
+        echo -e "    ${DIM}(daemon not yet running — start with: sudo systemctl start gnode-daemon)${NC}"
     fi
 }
 
@@ -4892,7 +4906,7 @@ print_summary() {
     echo -e "${GREEN}╚═══════════════════════════════════════════════════╝${NC}"
     echo ""
 
-    echo "  ${BOLD}Installed components:${NC}"
+    echo -e "  ${BOLD}Installed components:${NC}"
     for comp in "${resolved[@]}"; do
         local dir
         dir=$(get_install_dir "$comp")
@@ -4904,7 +4918,7 @@ print_summary() {
     done
 
     echo ""
-    echo "  ${BOLD}Next steps:${NC}"
+    echo -e "  ${BOLD}Next steps:${NC}"
 
     if needs_daemon "${resolved[@]}"; then
         if systemctl is-active --quiet gnode-daemon 2>/dev/null; then
@@ -4921,7 +4935,7 @@ print_summary() {
         local site_id
         site_id=$(echo "$SITE_DOMAIN" | sed 's/[.-]/_/g')
         echo ""
-        echo "  ${BOLD}Site deployment:${NC}"
+        echo -e "  ${BOLD}Site deployment:${NC}"
         echo -e "    ${GREEN}●${NC} https://${SITE_DOMAIN}"
         echo "    Site ID:     ${site_id}"
         echo "    Environment: ${SITE_ENV:-testing}"
@@ -4953,7 +4967,7 @@ print_summary() {
         fi
 
         echo ""
-        echo "  ${BOLD}Quick commands:${NC}"
+        echo -e "  ${BOLD}Quick commands:${NC}"
         echo "    geodineum status ${site_id}            # Full site details"
         echo "    geodineum env viewkey ${site_id}     # Show/generate viewkey"
         echo "    geodineum env show ${site_id}        # Environment + gate status"
@@ -4970,7 +4984,7 @@ print_summary() {
 
     if [[ ${#PHASE_RESULTS[@]} -gt 0 ]]; then
         echo ""
-        echo "  ${BOLD}Phase results:${NC}"
+        echo -e "  ${BOLD}Phase results:${NC}"
         for phase in "Deploy User" "Detection" "Prerequisites" "ValKey Setup" \
                      "Component Fetch" "Build" "Configuration" "Services" \
                      "Lua Functions" "Verification"; do
