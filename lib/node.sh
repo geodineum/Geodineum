@@ -6,16 +6,19 @@ NODE_STATE_FILE="${GEODINEUM_CONFIG_ROOT}/components/gnode/constellation.state"
 NODE_PEERS_DIR="${GEODINEUM_CONFIG_ROOT}/components/gnode/peers"
 
 usage_node() {
-    cat <<EOF
+    cat <<'EOF'
 Usage: sudo geodineum node <add|remove|expose|show> ...
 
-  add <name> <ip:port|roaming> [--tier web|full|compute|replica|admin|comms|vault] [--yes]
+  add <name> <ip:port|roaming> [--tier web|full|compute|replica|admin|comms|vault] [--lan | --master-endpoint <ip:port>] [--yes]
         On the master. Enrolls a new machine: its WireGuard peer, its own ValKey
         identity (`gnode_node_<name>` for workers, or revocable `gnode_operator_<name>`
         for `--tier admin`), and a bundle file naming the constellations it will serve.
         Prints the command the new machine runs (`install.sh --join <bundle>`). The
         first node add sets up the constellation's mesh.
-  add <name> <ip:port|roaming> --pubkey <key>
+        --lan                     Use this master's local LAN IP as the WireGuard endpoint
+                                  (for nodes on the same home/office network).
+        --master-endpoint <h:p>   Explicit master WireGuard endpoint written into the bundle.
+  add <name> <ip:port|roaming> --pubkey <key> [--lan | --master-endpoint <ip:port>]
         A machine that made its own WireGuard key (manual peer setup): adds the peer
         only and prints the [Interface]/[Peer] lines for that machine.
   remove <name> [--dry-run] [--force]
@@ -49,12 +52,115 @@ _nd_state() {
     sed -n "s/^$1=//p" "$NODE_STATE_FILE" | head -n1
 }
 
+_nd_detect_lan_ip() {
+    local ip=""
+    if command -v ip >/dev/null 2>&1; then
+        ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+    fi
+    if [[ -z "$ip" ]]; then
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    fi
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && echo "$ip" || true
+}
+
+_nd_is_private_ip() {
+    local host="${1%:*}"
+    [[ "$host" =~ ^10\. ]] \
+        || [[ "$host" =~ ^192\.168\. ]] \
+        || [[ "$host" =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]] \
+        || [[ "$host" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]]
+}
+
+_nd_resolve_master_endpoint() {
+    local name="$1" peer_ep="$2" use_lan="$3" explicit_ep="$4" yes_mode="$5"
+    local wg_port="${GEODINEUM_WG_PORT:-51820}"
+
+    if [[ -n "$explicit_ep" ]]; then
+        [[ "$explicit_ep" == *:* ]] || explicit_ep="${explicit_ep}:${wg_port}"
+        export GEODINEUM_MASTER_ENDPOINT="$explicit_ep"
+        log_info "Master WireGuard endpoint: ${GEODINEUM_MASTER_ENDPOINT} (--master-endpoint)"
+        return 0
+    fi
+    if [[ -n "${GEODINEUM_MASTER_ENDPOINT:-}" ]]; then
+        log_info "Master WireGuard endpoint: ${GEODINEUM_MASTER_ENDPOINT} (GEODINEUM_MASTER_ENDPOINT)"
+        return 0
+    fi
+
+    local lan_ip pub_ip
+    lan_ip="$(_nd_detect_lan_ip)"
+    if [[ "$use_lan" == true ]]; then
+        [[ -n "$lan_ip" ]] || { log_error "Could not detect local LAN IPv4 — pass --master-endpoint <ip:${wg_port}>"; return 1; }
+        export GEODINEUM_MASTER_ENDPOINT="${lan_ip}:${wg_port}"
+        log_info "Master WireGuard endpoint: ${GEODINEUM_MASTER_ENDPOINT} (--lan)"
+        return 0
+    fi
+
+    pub_ip="$(curl -fsS -4 --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+    [[ "$pub_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || pub_ip=""
+
+    local default_choice="2"
+    if _nd_is_private_ip "$peer_ep"; then
+        default_choice="1"
+    elif [[ -z "$pub_ip" && -n "$lan_ip" ]]; then
+        default_choice="1"
+    fi
+
+    if [[ "$yes_mode" == true ]]; then
+        if [[ "$default_choice" == "1" && -n "$lan_ip" ]]; then
+            export GEODINEUM_MASTER_ENDPOINT="${lan_ip}:${wg_port}"
+            log_info "Master WireGuard endpoint: ${GEODINEUM_MASTER_ENDPOINT} (auto-selected local LAN for private peer ${peer_ep})"
+        elif [[ -n "$pub_ip" ]]; then
+            export GEODINEUM_MASTER_ENDPOINT="${pub_ip}:${wg_port}"
+            log_info "Master WireGuard endpoint: ${GEODINEUM_MASTER_ENDPOINT} (public IP)"
+        elif [[ -n "$lan_ip" ]]; then
+            export GEODINEUM_MASTER_ENDPOINT="${lan_ip}:${wg_port}"
+            log_info "Master WireGuard endpoint: ${GEODINEUM_MASTER_ENDPOINT} (LAN fallback)"
+        fi
+        return 0
+    fi
+
+    echo ""
+    echo -e "  ${BOLD}Master WireGuard endpoint that '${name}' will connect to:${NC}"
+    echo -e "    ${BOLD}1) Local LAN${NC}   ${lan_ip:+${lan_ip}:${wg_port}}${lan_ip:-(not detected)}   ${DIM}(same home/office network)${NC}"
+    echo -e "    ${BOLD}2) Public IP${NC}   ${pub_ip:+${pub_ip}:${wg_port}}${pub_ip:-(not detected)}   ${DIM}(over the internet)${NC}"
+    echo -e "    ${BOLD}3) Custom${NC}      enter <ip:port> manually"
+    echo ""
+    local ep_choice=""
+    read -r -p "  Select [1-3, default: ${default_choice}]: " ep_choice < /dev/tty || true
+    ep_choice="${ep_choice:-$default_choice}"
+
+    case "$ep_choice" in
+        1)
+            [[ -n "$lan_ip" ]] || { log_error "No local LAN IP detected — choose option 3 or pass --master-endpoint <ip:${wg_port}>"; return 1; }
+            export GEODINEUM_MASTER_ENDPOINT="${lan_ip}:${wg_port}"
+            ;;
+        2)
+            [[ -n "$pub_ip" ]] || { log_error "No public IP detected — choose option 1/3 or pass --master-endpoint <ip:${wg_port}>"; return 1; }
+            export GEODINEUM_MASTER_ENDPOINT="${pub_ip}:${wg_port}"
+            ;;
+        3)
+            local custom_ep=""
+            read -r -p "  Master endpoint (<ip:port>, e.g. ${lan_ip:-192.168.1.10}:${wg_port}): " custom_ep < /dev/tty || true
+            [[ -n "$custom_ep" ]] || { log_error "No endpoint provided"; return 1; }
+            [[ "$custom_ep" == *:* ]] || custom_ep="${custom_ep}:${wg_port}"
+            export GEODINEUM_MASTER_ENDPOINT="$custom_ep"
+            ;;
+        *)
+            log_error "Invalid selection: ${ep_choice}"
+            return 1
+            ;;
+    esac
+    log_info "Master WireGuard endpoint: ${GEODINEUM_MASTER_ENDPOINT}"
+}
+
 cmd_node_add() {
-    local name="" endpoint="" tier="" yes=false pubkey=""
+    local name="" endpoint="" tier="" yes=false pubkey="" use_lan=false master_ep_opt=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --tier) tier="${2:-}"; shift 2 ;;
             --pubkey) pubkey="${2:-}"; shift 2 ;;
+            --lan)  use_lan=true; shift ;;
+            --master-endpoint) master_ep_opt="${2:-}"; shift 2 ;;
             --yes)  yes=true; shift ;;
             -h|--help) usage_node; exit 0 ;;
             -*) log_error "Unknown option: $1"; exit 2 ;;
@@ -65,12 +171,14 @@ cmd_node_add() {
     _nd_name_ok "$name" || { log_error "'$name' is not a usable node id (lowercase letters, digits, -)"; exit 2; }
     [[ "$endpoint" == roaming && ( -n "$pubkey" || "$tier" == admin ) ]] \
         || [[ "$endpoint" =~ ^[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] \
-        || { log_error "Endpoint must be <public-ip-or-host>:<wireguard-port>, e.g. 203.0.113.7:51820 (roaming allowed with --pubkey or --tier admin)"; exit 2; }
+        || { log_error "Endpoint must be <ip-or-host>:<wireguard-port>, e.g. 192.168.1.20:51820 or 203.0.113.7:51820 (roaming allowed with --pubkey or --tier admin)"; exit 2; }
     [[ -z "$pubkey" || "$pubkey" =~ ^[A-Za-z0-9+/]{42,43}=$ ]] || { log_error "--pubkey is not a WireGuard public key"; exit 2; }
     case "$tier" in ""|web|full|compute|replica|admin|comms|vault) ;; *) log_error "--tier must be web, full, compute, replica, admin, comms or vault"; exit 2 ;; esac
     require_sudo "Adding a node"
     _nd_setup
     [[ "$name" != "$(gnode_cli_node_id)" ]] || { log_error "'$name' is this node"; exit 2; }
+
+    _nd_resolve_master_endpoint "$name" "$endpoint" "$use_lan" "$master_ep_opt" "$yes" || return 1
 
     if [[ -z "$(_nd_state master_pubkey)" ]]; then
         echo ""
@@ -89,7 +197,7 @@ cmd_node_add() {
         "$ND_SETUP" --add-peer "$name" "$pubkey" "$endpoint" || return 1
         local ip master_ep
         ip="$(_nd_state "peer_${name}")"
-        master_ep="$(curl -fsS -4 --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}'):${GEODINEUM_WG_PORT:-51820}"
+        master_ep="${GEODINEUM_MASTER_ENDPOINT:-$(curl -fsS -4 --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}'):${GEODINEUM_WG_PORT:-51820}}"
         echo "  on ${name}:  /etc/wireguard/wg-geodineum.conf (the installer fills WORKER_PRIVATE_KEY from its own key):"
         echo "    [Interface]"
         echo "    Address = ${ip}/24"
