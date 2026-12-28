@@ -78,6 +78,8 @@ SITE_ENV=""
 DRY_RUN=false
 SKIP_BUILD=false
 YES_MODE=false
+VALKEY_INSTALL_METHOD=""  # native | docker | none (override Phase 4 prompt)
+CLI_DEPLOY_USER="${GEODINEUM_DEPLOY_USER:-}"
 ENABLE_AUTO_DEPLOY="${GEODINEUM_AUTO_DEPLOY:-false}"
 # Wizard state
 DEPLOY_TIER=""            # web | full | compute | replica (when joining constellation)
@@ -359,11 +361,13 @@ usage() {
     echo "  2. Components — standard (all) or custom selection"
     echo ""
     echo "Options:"
-    echo "  --profile <name>        Install predefined set: minimal, standard, compute, comms, vault"
+    echo "  --profile <name>        Install predefined set: standard, core, minimal, compute, comms, vault"
     echo "  --components <list>     Comma-separated components to install"
     echo "  --no-comms              Exclude Geodineum-COMMS (use a dedicated SMTP"
     echo "                          node, or notifications from the constellation master)"
     echo "  --with-comms            Force-include Geodineum-COMMS (non-interactive)"
+    echo "  --valkey <method>       Local ValKey install method: native, docker, or none"
+    echo "  --deploy-user <user>    Deploy user owning source trees (default: invoking user)"
     echo "  --install-root <path>   Production install location (default: /opt/geodineum)"
     echo "  --constellation-name <n> Name of a new constellation (default: geodineum; a-z, 0-9, _)"
     echo "  --deploy-tier <tier>    web, full, compute, replica, admin, comms, or vault (join constellation)"
@@ -388,9 +392,10 @@ usage() {
     echo "  GEODINEUM_BRANCH        Same as --branch (env-var form)"
     echo ""
     echo "Profiles:"
-    echo "  minimal     Client & framework only: gNode-Client + gCore (no daemon)"
-    echo "  standard    Full stack: ValKey + gNode daemon + gNode-Client + gCore + COMMS + BAK"
-    echo "  compute     gNode daemon only — no web server, PHP, or database"
+    echo "  standard    Full stack: ValKey + gNode daemon + gNode-ClientRS + gNode-Client + gCore + COMMS + BAK"
+    echo "  core        Barebones constellation: ValKey + gNode daemon + Rust gNode-ClientRS (zero PHP)"
+    echo "  minimal     PHP client & framework only: gNode-Client + gCore (no daemon)"
+    echo "  compute     Headless worker: gNode daemon + Rust gNode-ClientRS (no web/PHP/DB)"
     echo "  comms       Dedicated SMTP/DKIM/Telegram relay: gNode daemon + Geodineum-COMMS (no web/DB)"
     echo "  vault       Dedicated archive/backup/Horon mirror: gNode daemon + Geodineum-BAK (no web/DB)"
     echo ""
@@ -409,6 +414,8 @@ parse_args() {
             --components)   COMPONENTS="$2"; shift 2 ;;
             --no-comms)     WITH_COMMS=false; COMMS_EXPLICIT=true; shift ;;
             --with-comms)   WITH_COMMS=true;  COMMS_EXPLICIT=true; shift ;;
+            --valkey)       VALKEY_INSTALL_METHOD="$2"; shift 2 ;;
+            --deploy-user)  CLI_DEPLOY_USER="$2"; shift 2 ;;
             --site)         SITE_DOMAIN="$2"; shift 2 ;;
             --theme)        SITE_THEME="$2"; shift 2 ;;
             --env)          SITE_ENV="$2"; shift 2 ;;
@@ -507,6 +514,7 @@ validate_install_root() {
 get_repo() {
     case "$1" in
         gnode-daemon)       echo "geodineum/gNode" ;;
+        gnode-client-rs)    echo "geodineum/gNode-ClientRS" ;;
         gnode-client)       echo "geodineum/gNode-Client" ;;
         gcore)              echo "geodineum/gCore" ;;
         gtemplate-wp)       echo "geodineum/gTemplate" ;;
@@ -520,6 +528,7 @@ get_repo() {
 get_install_dir() {
     case "$1" in
         gnode-daemon)       echo "gNode" ;;
+        gnode-client-rs)    echo "gNode-ClientRS" ;;
         gnode-client)       echo "gNode-Client" ;;
         gcore)              echo "gCore" ;;
         gtemplate-wp)       echo "gTemplate" ;;
@@ -533,6 +542,7 @@ get_install_dir() {
 get_deps() {
     case "$1" in
         gnode-daemon)       echo "valkey" ;;
+        gnode-client-rs)    echo "valkey" ;;
         gnode-client)       echo "valkey" ;;
         gcore)              echo "gnode-client" ;;
         gtemplate-wp)       echo "gcore" ;;
@@ -546,11 +556,12 @@ get_deps() {
 get_profile_components() {
     case "$1" in
         minimal)    echo "gnode-client gcore" ;;
-        standard)   echo "gnode-daemon gnode-client gcore geodineum-comms geodineum-bak" ;;
-        compute)    echo "gnode-daemon" ;;
+        core)       echo "gnode-daemon gnode-client-rs" ;;
+        standard)   echo "gnode-daemon gnode-client-rs gnode-client gcore geodineum-comms geodineum-bak" ;;
+        compute)    echo "gnode-daemon gnode-client-rs" ;;
         comms)      echo "gnode-daemon geodineum-comms" ;;
         vault)      echo "gnode-daemon geodineum-bak" ;;
-        *)          log_error "Unknown profile: $1 (available: minimal, standard, compute, comms, vault)"; exit 1 ;;
+        *)          log_error "Unknown profile: $1 (available: standard, core, minimal, compute, comms, vault)"; exit 1 ;;
     esac
 }
 
@@ -762,7 +773,19 @@ phase_deploy_user() {
     echo -e "  The deploy user will own all source code and run auto-deploy."
     echo ""
 
-    if [[ "$YES_MODE" == "true" ]]; then
+    if [[ -n "$CLI_DEPLOY_USER" ]]; then
+        DEPLOY_USER="$CLI_DEPLOY_USER"
+        if ! id -u "$DEPLOY_USER" &>/dev/null; then
+            log_info "Creating user ${DEPLOY_USER}..."
+            if [[ "$DRY_RUN" == "true" ]]; then
+                log_dry "useradd --system --create-home --shell /bin/bash ${DEPLOY_USER}"
+            else
+                txn_useradd "$DEPLOY_USER" --system --create-home --shell /bin/bash
+                log_success "Created user ${DEPLOY_USER}"
+            fi
+        fi
+        log_info "Using deploy user: ${DEPLOY_USER} (--deploy-user / GEODINEUM_DEPLOY_USER)"
+    elif [[ "$YES_MODE" == "true" ]]; then
         DEPLOY_USER="$current_user"
         log_info "Using current user: ${DEPLOY_USER} (--yes mode)"
     else
@@ -1652,26 +1675,33 @@ phase_selection() {
     echo -e "  ${BOLD}Step 2: What to install?${NC}"
     echo ""
     echo -e "    ${BOLD}1) Standard${NC}       Full constellation stack ${GREEN}<- recommended${NC}"
-    echo -e "       ${DIM}ValKey + gNode daemon + gNode-Client + gCore + COMMS + BAK${NC}"
-    echo -e "       ${DIM}Core Geodineum infrastructure, notifications, and backups${NC}"
+    echo -e "       ${DIM}ValKey + gNode daemon + gNode-ClientRS + gNode-Client + gCore + COMMS + BAK${NC}"
+    echo -e "       ${DIM}Complete Geodineum infrastructure, notifications, and backups${NC}"
     echo ""
-    echo -e "    ${BOLD}2) Minimal${NC}        Client & framework only (no daemon)"
-    echo -e "       ${DIM}gCore + gNode-Client — lightweight mode${NC}"
+    echo -e "    ${BOLD}2) Core${NC}           Barebones constellation (zero PHP)"
+    echo -e "       ${DIM}ValKey + gNode daemon + Rust gNode-ClientRS${NC}"
     echo ""
-    echo -e "    ${BOLD}3) Custom${NC}         Choose individual components"
+    echo -e "    ${BOLD}3) Minimal${NC}        PHP client & framework only (no daemon)"
+    echo -e "       ${DIM}gCore + gNode-Client — lightweight PHP mode${NC}"
+    echo ""
+    echo -e "    ${BOLD}4) Custom${NC}         Choose individual components"
     echo -e "       ${DIM}Select exactly what you need${NC}"
     echo ""
 
     local comp_choice
-    read -p "  Select [1-3, default: 1]: " -n 1 comp_choice
+    read -p "  Select [1-4, default: 1]: " -n 1 comp_choice
     echo ""
 
     case "${comp_choice:-1}" in
         2)
-            PROFILE="minimal"
-            log_info "Selected: minimal"
+            PROFILE="core"
+            log_info "Selected: core (ValKey + gNode daemon + Rust gNode-ClientRS)"
             ;;
         3)
+            PROFILE="minimal"
+            log_info "Selected: minimal (PHP client & framework only)"
+            ;;
+        4)
             wizard_custom_selection
             ;;
         *)
@@ -1704,6 +1734,7 @@ wizard_custom_selection() {
 
     local -a available=(
         "gnode-daemon|Geometric topology engine + stream processor"
+        "gnode-client-rs|Rust client library for gNode (PQ + ValKey)"
         "gnode-client|PHP client library for gNode"
         "gcore|Manager-of-managers PHP framework"
         "geodineum-comms|Notification daemon (email, Telegram)"
@@ -2671,18 +2702,29 @@ phase_valkey() {
     echo ""
     echo -e "  ${BOLD}ValKey installation method:${NC}"
     echo ""
-    echo -e "    ${BOLD}1) native${NC}     Install valkey-server via apt (recommended)"
-    echo -e "    ${BOLD}2) docker${NC}     Run ValKey in Docker container"
-    echo -e "    ${BOLD}3) skip${NC}       I'll set up ValKey myself"
+    echo -e "    ${BOLD}1) native${NC}        Install valkey-server via apt (recommended)"
+    echo -e "    ${BOLD}2) docker${NC}        Run ValKey in Docker container"
+    echo -e "    ${BOLD}3) don't install${NC} I already have ValKey or will configure it later"
     echo ""
 
-    local valkey_choice
-    if [[ "$YES_MODE" == "true" ]]; then
-        valkey_choice="1"
-    else
-        read -p "  Select [1-3, default: 1]: " -n 1 valkey_choice || true
-        echo ""
-    fi
+    local valkey_choice=""
+    case "${VALKEY_INSTALL_METHOD,,}" in
+        native)       valkey_choice="1"; log_info "ValKey method: native (--valkey native)" ;;
+        docker)       valkey_choice="2"; log_info "ValKey method: docker (--valkey docker)" ;;
+        none|skip)    valkey_choice="3"; log_info "ValKey method: don't install (--valkey none)" ;;
+        "")
+            if [[ "$YES_MODE" == "true" ]]; then
+                valkey_choice="1"
+            else
+                read -p "  Select [1-3, default: 1]: " -n 1 valkey_choice || true
+                echo ""
+            fi
+            ;;
+        *)
+            log_error "Unknown --valkey value: '${VALKEY_INSTALL_METHOD}' (expected: native, docker, or none)"
+            return 1
+            ;;
+    esac
 
     if [[ ! "${valkey_choice:-1}" =~ ^[123]$ ]]; then
         log_warning "Invalid choice '${valkey_choice}' — defaulting to (1) native"
@@ -2858,7 +2900,7 @@ phase_valkey() {
             ;;
 
         3)
-            log_info "Skipping ValKey setup — configure manually before starting gNode"
+            log_info "Not installing ValKey — configure connection in /etc/geodineum/bootstrap.env if using an external server"
             ;;
     esac
 
@@ -3876,6 +3918,10 @@ build_component() {
             fi
             ;;
 
+        gnode-client-rs)
+            log_detail "gNode-ClientRS is a Rust library crate — ready at ${install_dir}"
+            ;;
+
         gtemplate-wp)
             # gTemplate loads gCore at runtime via WordPress mu-plugin rather than Packagist.
             log_detail "gTemplate loads gCore via WordPress mu-plugin — skipping composer install"
@@ -4494,7 +4540,7 @@ phase_services() {
              -exec sh -c 'head -c 2 "$1" 2>/dev/null | grep -q "^#!" && chmod 0750 "$1"' _ {} \; 2>/dev/null
     }
 
-    for repo_dir in gNode; do
+    for repo_dir in gNode gNode-ClientRS; do
         if [[ -d "${INSTALL_ROOT}/${repo_dir}" ]]; then
             if type geodeploy_fix_perms &>/dev/null; then
                 geodeploy_fix_perms "${INSTALL_ROOT}/${repo_dir}" "${DEPLOY_USER}" "gnode"
@@ -4605,9 +4651,16 @@ phase_services() {
                 log_info "Node ID defaulted to ${GNODE_NODE_ID} (short hostname)"
             fi
             export GNODE_NODE_ID GNODE_CONSTELLATIONS INSTALL_ROOT GEODINEUM_ROOT="${INSTALL_ROOT}"
-            if ! "$service_script"; then
-                log_warning "Service installation had issues — see output above"
-                rc=1
+            if [[ "$YES_MODE" == "true" ]]; then
+                if ! "$service_script" </dev/null; then
+                    log_warning "Service installation had issues — see output above"
+                    rc=1
+                fi
+            else
+                if ! "$service_script"; then
+                    log_warning "Service installation had issues — see output above"
+                    rc=1
+                fi
             fi
         else
             log_warning "install-gnode-service.sh not found — systemd service not installed"
@@ -4997,7 +5050,9 @@ print_summary() {
         done
     fi
 
-    print_cog_load_status
+    if needs_daemon "${resolved[@]}"; then
+        print_cog_load_status
+    fi
 
     if [[ -n "${LOG_FILE:-}" ]] && [[ -f "${LOG_FILE:-}" ]]; then
         echo ""
