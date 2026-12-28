@@ -5351,7 +5351,7 @@ main() {
     fi
     run_phase "Lua Functions" phase_functions false "${resolved[@]}"
 
-    if printf '%s\n' "${resolved[@]}" | grep -q 'gcore'; then
+    if printf '%s\n' "${resolved[@]}" | grep -q 'gcore' && needs_daemon "${resolved[@]}"; then
         if [[ "$DRY_RUN" != "true" && "$SKIP_LOCAL_VALKEY" != "true" && "$VALKEY_REPLICA" != "true" ]]; then
             local seed_script="${INSTALL_ROOT}/gCore/scripts/seed-manager-defaults.sh"
             if [[ -x "$seed_script" ]]; then
