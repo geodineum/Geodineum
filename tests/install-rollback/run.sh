@@ -18,4 +18,39 @@ is "a new clone is recorded" "${INSTALLED_REPOS[*]}" "$D/alpha"
 fetch_component alpha; is "an existing tree is not recorded again" "${#INSTALLED_REPOS[@]}" 1
 rc=0; fetch_component broken || rc=$?; is "a failure returns the original's code" "$rc" 3
 is "a failure records nothing" "${#INSTALLED_REPOS[@]}" 1
+
+# Verify transactional EXIT-trap rollback removes newly created paths/repos
+# while preserving pre-existing paths untouched.
+TXN_BLOCK="$(awk '/# Transactional Install Journal & Rollback Primitives/{f=1} f{print} f&&/^}$/&&prev~/exit 130/{exit} {prev=$0}' "$HERE/install.sh")"
+[[ -n "$TXN_BLOCK" ]] || { echo "  FAIL transactional rollback block not found in install.sh"; exit 1; }
+PRE_FILE="$D/preexisting.txt"
+echo "keep-me" > "$PRE_FILE"
+set +e
+bash -c '
+set -euo pipefail
+log_info() { :; }
+log_error() { :; }
+DRY_RUN="false"
+INSTALL_ROOT="$1"
+'"$TXN_BLOCK"'
+TXN_ACTIVE="true"
+trap _txn_on_exit EXIT
+track_path_if_new "$1/preexisting.txt"
+track_path_if_new "$1/new-dir"
+mkdir -p "$1/new-dir"
+track_path_if_new "$1/new-dir/child.conf"
+echo "secret" > "$1/new-dir/child.conf"
+mkdir -p "$1/new-repo"
+INSTALLED_REPOS+=("$1/new-repo")
+# Simulate unexpected hard exit 1 mid-phase
+exit 1
+' _ "$D" >/dev/null 2>&1
+txn_rc=$?
+set -e
+is "failed transaction propagates non-zero exit code" "$txn_rc" 1
+is "newly created child file rolled back" "$([[ ! -e "$D/new-dir/child.conf" ]] && echo gone || echo kept)" "gone"
+is "newly created parent dir rolled back" "$([[ ! -e "$D/new-dir" ]] && echo gone || echo kept)" "gone"
+is "newly cloned repo rolled back" "$([[ ! -e "$D/new-repo" ]] && echo gone || echo kept)" "gone"
+is "pre-existing file preserved by rollback" "$(cat "$PRE_FILE" 2>/dev/null || echo missing)" "keep-me"
+
 echo "== $pass ok, $fail failed"; exit $(( fail > 0 ))

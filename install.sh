@@ -135,6 +135,200 @@ GNODE_INSTALLED=false
 CONFIG_EXISTS=false
 
 # =============================================================================
+# Transactional Install Journal & Rollback Primitives
+# =============================================================================
+# Every resource created by THIS run (and ONLY resources that did not already
+# exist before this run) is recorded in memory. An EXIT trap guarantees that
+# ANY failure (non-zero return, exit 1, set -e abort, Ctrl-C/TERM, or operator
+# cancellation after Phase 0) automatically rolls back all mutations in LIFO
+# order unless TXN_COMMITTED=true is reached at the very end of main().
+TXN_ACTIVE="false"
+TXN_COMMITTED="false"
+TXN_ROLLED_BACK="false"
+INSTALLED_REPOS=()
+INSTALLED_SERVICES=()
+INSTALLED_PATHS=()
+INSTALLED_USERS=()
+INSTALLED_GROUPS=()
+INSTALLED_GROUP_MEMBERS=()
+INSTALLED_CRON="false"
+
+track_path_if_new() {
+    local p="$1"
+    [[ -z "$p" ]] && return 0
+    [[ "${DRY_RUN:-false}" == "true" ]] && return 0
+    if [[ ! -e "$p" && ! -L "$p" ]]; then
+        local existing
+        for existing in "${INSTALLED_PATHS[@]:-}"; do
+            [[ "$existing" == "$p" ]] && return 0
+        done
+        INSTALLED_PATHS+=("$p")
+    fi
+}
+
+track_service_if_new() {
+    local svc="$1"
+    [[ -z "$svc" ]] && return 0
+    [[ "${DRY_RUN:-false}" == "true" ]] && return 0
+    local base="${svc%.service}"
+    base="${base%.timer}"
+    if [[ ! -f "/etc/systemd/system/${base}.service" && ! -f "/etc/systemd/system/${base}.timer" ]]; then
+        local existing
+        for existing in "${INSTALLED_SERVICES[@]:-}"; do
+            [[ "$existing" == "$svc" ]] && return 0
+        done
+        INSTALLED_SERVICES+=("$svc")
+    fi
+}
+
+txn_groupadd() {
+    local grp="$1"
+    [[ -z "$grp" ]] && return 0
+    [[ "${DRY_RUN:-false}" == "true" ]] && return 0
+    if ! getent group "$grp" &>/dev/null; then
+        groupadd --system "$grp" || return 1
+        INSTALLED_GROUPS+=("$grp")
+    fi
+}
+
+txn_useradd() {
+    local user="$1"; shift
+    [[ -z "$user" ]] && return 0
+    [[ "${DRY_RUN:-false}" == "true" ]] && return 0
+    if ! id -u "$user" &>/dev/null; then
+        useradd "$@" "$user" || return 1
+        INSTALLED_USERS+=("$user")
+    fi
+}
+
+txn_usermod_add_group() {
+    local grp="$1" user="$2"
+    [[ -z "$grp" || -z "$user" ]] && return 0
+    [[ "${DRY_RUN:-false}" == "true" ]] && return 0
+    id -u "$user" &>/dev/null || return 0
+    getent group "$grp" &>/dev/null || return 0
+    local members
+    members=$(getent group "$grp" 2>/dev/null | awk -F: '{print $4}')
+    if [[ ",${members}," != *",${user},"* ]]; then
+        if usermod -aG "$grp" "$user" 2>/dev/null; then
+            INSTALLED_GROUP_MEMBERS+=("${user}:${grp}")
+        fi
+    fi
+}
+
+rollback() {
+    [[ "${TXN_ROLLED_BACK}" == "true" ]] && return 0
+    TXN_ROLLED_BACK="true"
+    set +e
+
+    echo ""
+    log_error "Installation did not complete — rolling back all changes made by this run"
+    log_info "Pre-existing system state and apt/Rust/PHP prerequisites are preserved"
+    echo ""
+
+    # Preserve the install log in /tmp before removing /var/log/geodineum (if newly created).
+    local saved_log=""
+    if [[ -n "${LOG_FILE:-}" ]] && [[ -f "${LOG_FILE:-}" ]]; then
+        saved_log="/tmp/geodineum-install-failed-$(date +%Y%m%d-%H%M%S).log"
+        cp -f "$LOG_FILE" "$saved_log" 2>/dev/null || saved_log=""
+    fi
+
+    # 1. Stop, disable, and remove systemd units created during this run.
+    local svc base
+    for (( _idx=${#INSTALLED_SERVICES[@]}-1 ; _idx>=0 ; _idx-- )); do
+        svc="${INSTALLED_SERVICES[$_idx]}"
+        [[ -n "$svc" ]] || continue
+        log_info "Stopping & removing service: ${svc}"
+        systemctl stop "$svc" 2>/dev/null || true
+        systemctl disable "$svc" 2>/dev/null || true
+        systemctl reset-failed "$svc" 2>/dev/null || true
+        base="${svc%.service}"
+        base="${base%.timer}"
+        rm -f "/etc/systemd/system/${base}.service" "/etc/systemd/system/${base}.timer" 2>/dev/null || true
+        rm -rf "/etc/systemd/system/${base}.service.d" 2>/dev/null || true
+    done
+    [[ ${#INSTALLED_SERVICES[@]} -gt 0 ]] && systemctl daemon-reload 2>/dev/null || true
+
+    # 2. Remove repos cloned during this run.
+    local repo_dir
+    for (( _idx=${#INSTALLED_REPOS[@]}-1 ; _idx>=0 ; _idx-- )); do
+        repo_dir="${INSTALLED_REPOS[$_idx]}"
+        if [[ -n "$repo_dir" && -d "$repo_dir" ]]; then
+            log_info "Removing repo: ${repo_dir}"
+            rm -rf "$repo_dir"
+        fi
+    done
+
+    # 3. Remove newly created paths in reverse (LIFO: children before parents).
+    local _idx _p
+    for (( _idx=${#INSTALLED_PATHS[@]}-1 ; _idx>=0 ; _idx-- )); do
+        _p="${INSTALLED_PATHS[$_idx]}"
+        if [[ -n "$_p" ]] && [[ -e "$_p" || -L "$_p" ]]; then
+            log_info "Removing: ${_p}"
+            rm -rf "$_p"
+        fi
+    done
+
+    # 4. Remove cron entry if added by this run (or if orchestrator checkout is gone).
+    if [[ "$INSTALLED_CRON" == "true" ]] \
+            || { [[ ! -f "${INSTALL_ROOT}/Geodineum/scripts/geodeploy-orchestrator" ]] \
+                 && crontab -l 2>/dev/null | grep -c "geodeploy-orchestrator" >/dev/null; }; then
+        log_info "Removing geodeploy-orchestrator from root's crontab"
+        crontab -l 2>/dev/null | grep -v "geodeploy-orchestrator" | crontab - 2>/dev/null || true
+    fi
+
+    # 5. Undo group memberships added by this run, then delete newly created users & groups.
+    local pair u g
+    for (( _idx=${#INSTALLED_GROUP_MEMBERS[@]}-1 ; _idx>=0 ; _idx-- )); do
+        pair="${INSTALLED_GROUP_MEMBERS[$_idx]}"
+        u="${pair%%:*}"
+        g="${pair#*:}"
+        if [[ -n "$u" && -n "$g" ]] && id -u "$u" &>/dev/null && getent group "$g" &>/dev/null; then
+            gpasswd -d "$u" "$g" >/dev/null 2>&1 || true
+        fi
+    done
+
+    for (( _idx=${#INSTALLED_USERS[@]}-1 ; _idx>=0 ; _idx-- )); do
+        u="${INSTALLED_USERS[$_idx]}"
+        if [[ -n "$u" ]] && id -u "$u" &>/dev/null; then
+            log_info "Removing user created in this run: ${u}"
+            userdel "$u" 2>/dev/null || true
+        fi
+    done
+
+    for (( _idx=${#INSTALLED_GROUPS[@]}-1 ; _idx>=0 ; _idx-- )); do
+        g="${INSTALLED_GROUPS[$_idx]}"
+        if [[ -n "$g" ]] && getent group "$g" &>/dev/null; then
+            log_info "Removing group created in this run: ${g}"
+            groupdel "$g" 2>/dev/null || true
+        fi
+    done
+
+    echo ""
+    log_info "Rollback complete — system restored to pre-install state. Re-run: sudo ./install.sh"
+    if [[ -n "$saved_log" && -f "$saved_log" ]]; then
+        log_info "Failure log saved at: ${saved_log}"
+    elif [[ -n "${LOG_FILE:-}" && -f "${LOG_FILE:-}" ]]; then
+        log_info "Log: ${LOG_FILE}"
+    fi
+}
+
+_txn_on_exit() {
+    local exit_rc=$?
+    if [[ "${TXN_ACTIVE}" == "true" && "${TXN_COMMITTED}" != "true" && "${DRY_RUN:-false}" != "true" ]]; then
+        rollback
+    fi
+    exit "$exit_rc"
+}
+
+rollback_on_interrupt() {
+    echo ""
+    log_error "Installation interrupted (signal received) — rolling back"
+    rollback
+    exit 130
+}
+
+# =============================================================================
 # Banner + Usage
 # =============================================================================
 
@@ -583,8 +777,12 @@ phase_deploy_user() {
 
             if ! id -u "$DEPLOY_USER" &>/dev/null; then
                 log_info "Creating user ${DEPLOY_USER}..."
-                useradd --system --create-home --shell /bin/bash "$DEPLOY_USER"
-                log_success "Created user ${DEPLOY_USER}"
+                if [[ "$DRY_RUN" == "true" ]]; then
+                    log_dry "useradd --system --create-home --shell /bin/bash ${DEPLOY_USER}"
+                else
+                    txn_useradd "$DEPLOY_USER" --system --create-home --shell /bin/bash
+                    log_success "Created user ${DEPLOY_USER}"
+                fi
             fi
         else
             DEPLOY_USER="$current_user"
@@ -595,85 +793,91 @@ phase_deploy_user() {
 
     if [[ -z "$DEPLOY_HOME" ]]; then
         log_error "Cannot determine home directory for ${DEPLOY_USER}"
-        exit 1
+        return 1
     fi
 
-    # One group per resource class (least privilege); www-data never joins a broad group.
-    getent group gnode               &>/dev/null || groupadd --system gnode
-    if ! id -u gnode &>/dev/null; then
-        useradd --system --gid gnode --no-create-home \
-                --home-dir "${INSTALL_ROOT}" \
-                --shell /usr/sbin/nologin gnode 2>/dev/null || \
-            log_warning "Could not create gnode user early — Phase 7 will retry"
-    fi
-    getent group geodineum           &>/dev/null || groupadd --system geodineum
-    getent group geodineum-creds     &>/dev/null || groupadd --system geodineum-creds
-    getent group geodineum-dash      &>/dev/null || groupadd --system geodineum-dash
-    getent group geodineum-bootstrap &>/dev/null || groupadd --system geodineum-bootstrap
-    # geodineum-web reads web-site credentials; geodineum-code reads shared source only.
-    getent group geodineum-web       &>/dev/null || groupadd --system geodineum-web
-    getent group geodineum-code      &>/dev/null || groupadd --system geodineum-code
-
-    # Dedicated COMMS identity, so a compromised gateway is not the daemon.
-    getent group geodineum-comms     &>/dev/null || groupadd --system geodineum-comms
-    if ! getent passwd geodineum-comms &>/dev/null; then
-        useradd --system --gid geodineum-comms --no-create-home \
-                --home-dir "${INSTALL_ROOT}/Geodineum-COMMS" \
-                --shell /usr/sbin/nologin geodineum-comms 2>/dev/null || \
-            log_warning "Could not create geodineum-comms user — COMMS will fall back to manual setup"
-    fi
-
-    usermod -aG geodineum           "$DEPLOY_USER" 2>/dev/null || true
-    usermod -aG geodineum-creds     "$DEPLOY_USER" 2>/dev/null || true
-    usermod -aG geodineum-dash      "$DEPLOY_USER" 2>/dev/null || true
-    usermod -aG geodineum-bootstrap "$DEPLOY_USER" 2>/dev/null || true
-    usermod -aG gnode               "$DEPLOY_USER" 2>/dev/null || true
-    usermod -aG systemd-journal     "$DEPLOY_USER" 2>/dev/null || true
-    usermod -aG www-data            "$DEPLOY_USER" 2>/dev/null || true
-
-    # geodineum-bootstrap grants bootstrap.env read only; add a member only for a real read need.
-    local _hosts_sites=1
-    [[ "${DEPLOY_TIER:-}" == compute ]] && _hosts_sites=0
-    (( _hosts_sites )) && usermod -aG geodineum-bootstrap www-data 2>/dev/null || true
-    usermod -aG geodineum-bootstrap gnode    2>/dev/null || true
-    if id geodineum-comms >/dev/null 2>&1; then
-        usermod -aG geodineum-bootstrap geodineum-comms 2>/dev/null || true
-    fi
-
-    # Group changes reach Apache/PHP-FPM only after their restart later in the install.
-    if (( _hosts_sites )); then
-        usermod -aG geodineum-web    www-data 2>/dev/null || true
-        usermod -aG geodineum-code   www-data 2>/dev/null || true
-    fi
-    # Optional extra consumers of shared framework source (env GEODINEUM_CODE_CONSUMERS or /etc/geodineum/code-consumers.conf).
-    local _extra_consumers="${GEODINEUM_CODE_CONSUMERS:-}"
-    if [[ -r /etc/geodineum/code-consumers.conf ]]; then
-        _extra_consumers+=" $(awk '!/^[[:space:]]*(#|$)/ {sub(/:.*/, "", $1); print $1}' /etc/geodineum/code-consumers.conf)"
-    fi
-    local _cu _added_extra=""
-    for _cu in $_extra_consumers; do
-        [[ -n "$_cu" && "$_cu" != "www-data" ]] || continue
-        if id "$_cu" >/dev/null 2>&1; then
-            usermod -aG geodineum-bootstrap "$_cu" 2>/dev/null || true
-            usermod -aG geodineum-code "$_cu" 2>/dev/null || true
-            _added_extra+=", ${_cu}"
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_dry "Create Geodineum groups/service users (gnode, geodineum-comms) and /etc/geodineum/deploy.env"
+    else
+        # One group per resource class (least privilege); www-data never joins a broad group.
+        txn_groupadd gnode || true
+        if ! id -u gnode &>/dev/null; then
+            txn_useradd gnode --system --gid gnode --no-create-home \
+                    --home-dir "${INSTALL_ROOT}" \
+                    --shell /usr/sbin/nologin 2>/dev/null || \
+                log_warning "Could not create gnode user early — Phase 7 will retry"
         fi
-    done
-    log_success "${DEPLOY_USER} is in groups: geodineum, geodineum-creds, geodineum-dash, geodineum-bootstrap, gnode, systemd-journal, www-data"
-    log_info "geodineum-bootstrap members: www-data, gnode, ${DEPLOY_USER}$(id geodineum-comms >/dev/null 2>&1 && echo ', geodineum-comms')${_added_extra}"
-    log_info "geodineum-web members:       www-data (web-site creds only)"
-    log_info "geodineum-code members:      www-data${_added_extra} (shared source only)"
+        txn_groupadd geodineum           || true
+        txn_groupadd geodineum-creds     || true
+        txn_groupadd geodineum-dash      || true
+        txn_groupadd geodineum-bootstrap || true
+        # geodineum-web reads web-site credentials; geodineum-code reads shared source only.
+        txn_groupadd geodineum-web       || true
+        txn_groupadd geodineum-code      || true
 
-    # Cron-driven auto-deploy has no SUDO_USER, so the deploy identity is recorded here.
-    install -d -m 0751 -o root -g geodineum /etc/geodineum
-    cat > /etc/geodineum/deploy.env <<EOF_DEPLOY_ENV
+        # Dedicated COMMS identity, so a compromised gateway is not the daemon.
+        txn_groupadd geodineum-comms     || true
+        if ! getent passwd geodineum-comms &>/dev/null; then
+            txn_useradd geodineum-comms --system --gid geodineum-comms --no-create-home \
+                    --home-dir "${INSTALL_ROOT}/Geodineum-COMMS" \
+                    --shell /usr/sbin/nologin 2>/dev/null || \
+                log_warning "Could not create geodineum-comms user — COMMS will fall back to manual setup"
+        fi
+
+        txn_usermod_add_group geodineum           "$DEPLOY_USER"
+        txn_usermod_add_group geodineum-creds     "$DEPLOY_USER"
+        txn_usermod_add_group geodineum-dash      "$DEPLOY_USER"
+        txn_usermod_add_group geodineum-bootstrap "$DEPLOY_USER"
+        txn_usermod_add_group gnode               "$DEPLOY_USER"
+        txn_usermod_add_group systemd-journal     "$DEPLOY_USER"
+        txn_usermod_add_group www-data            "$DEPLOY_USER"
+
+        # geodineum-bootstrap grants bootstrap.env read only; add a member only for a real read need.
+        local _hosts_sites=1
+        [[ "${DEPLOY_TIER:-}" == compute ]] && _hosts_sites=0
+        (( _hosts_sites )) && txn_usermod_add_group geodineum-bootstrap www-data
+        txn_usermod_add_group geodineum-bootstrap gnode
+        if id geodineum-comms >/dev/null 2>&1; then
+            txn_usermod_add_group geodineum-bootstrap geodineum-comms
+        fi
+
+        # Group changes reach Apache/PHP-FPM only after their restart later in the install.
+        if (( _hosts_sites )); then
+            txn_usermod_add_group geodineum-web    www-data
+            txn_usermod_add_group geodineum-code   www-data
+        fi
+        # Optional extra consumers of shared framework source (env GEODINEUM_CODE_CONSUMERS or /etc/geodineum/code-consumers.conf).
+        local _extra_consumers="${GEODINEUM_CODE_CONSUMERS:-}"
+        if [[ -r /etc/geodineum/code-consumers.conf ]]; then
+            _extra_consumers+=" $(awk '!/^[[:space:]]*(#|$)/ {sub(/:.*/, "", $1); print $1}' /etc/geodineum/code-consumers.conf)"
+        fi
+        local _cu _added_extra=""
+        for _cu in $_extra_consumers; do
+            [[ -n "$_cu" && "$_cu" != "www-data" ]] || continue
+            if id "$_cu" >/dev/null 2>&1; then
+                txn_usermod_add_group geodineum-bootstrap "$_cu"
+                txn_usermod_add_group geodineum-code "$_cu"
+                _added_extra+=", ${_cu}"
+            fi
+        done
+        log_success "${DEPLOY_USER} is in groups: geodineum, geodineum-creds, geodineum-dash, geodineum-bootstrap, gnode, systemd-journal, www-data"
+        log_info "geodineum-bootstrap members: www-data, gnode, ${DEPLOY_USER}$(id geodineum-comms >/dev/null 2>&1 && echo ', geodineum-comms')${_added_extra}"
+        log_info "geodineum-web members:       www-data (web-site creds only)"
+        log_info "geodineum-code members:      www-data${_added_extra} (shared source only)"
+
+        # Cron-driven auto-deploy has no SUDO_USER, so the deploy identity is recorded here.
+        track_path_if_new /etc/geodineum
+        track_path_if_new /etc/geodineum/deploy.env
+        install -d -m 0751 -o root -g geodineum /etc/geodineum
+        cat > /etc/geodineum/deploy.env <<EOF_DEPLOY_ENV
 DEPLOY_USER=${DEPLOY_USER}
 DEPLOY_HOME=${DEPLOY_HOME}
 EOF_DEPLOY_ENV
-    # Not a secret, but never world-readable; read by the deploy user.
-    chmod 0640 /etc/geodineum/deploy.env
-    chown root:geodineum-bootstrap /etc/geodineum/deploy.env
-    log_detail "Persisted deploy identity to /etc/geodineum/deploy.env (root:geodineum-bootstrap 0640)"
+        # Not a secret, but never world-readable; read by the deploy user.
+        chmod 0640 /etc/geodineum/deploy.env
+        chown root:geodineum-bootstrap /etc/geodineum/deploy.env
+        log_detail "Persisted deploy identity to /etc/geodineum/deploy.env (root:geodineum-bootstrap 0640)"
+    fi
 
     # --- SSH deploy key setup & GitHub clone protocol ---
     # Public Geodineum repos clone over HTTPS with zero key setup. An SSH deploy
@@ -809,6 +1013,40 @@ _version_ge() {
     [[ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -n1)" == "$need" ]]
 }
 
+# Run a rustup/cargo/rustc command AS the target user with their own HOME/RUSTUP_HOME/CARGO_HOME.
+# Critical: rustup shims read $HOME/.rustup; invoking ${user_home}/.cargo/bin/rustc as root
+# looks in /root/.rustup and fails with "no default toolchain configured".
+_run_as_rust_user() {
+    local user="$1" home="$2"; shift 2
+    if [[ "$(id -u)" -eq 0 && -n "$user" && "$user" != "root" ]]; then
+        sudo -H -u "$user" env \
+            "HOME=${home}" \
+            "CARGO_HOME=${home}/.cargo" \
+            "RUSTUP_HOME=${home}/.rustup" \
+            "PATH=${home}/.cargo/bin:${PATH}" \
+            "$@"
+    else
+        env \
+            "HOME=${home}" \
+            "CARGO_HOME=${home}/.cargo" \
+            "RUSTUP_HOME=${home}/.rustup" \
+            "PATH=${home}/.cargo/bin:${PATH}" \
+            "$@"
+    fi
+}
+
+_probe_user_rustc_version() {
+    local user="$1" home="$2"
+    [[ -n "$home" && -x "${home}/.cargo/bin/rustc" ]] || return 0
+    _run_as_rust_user "$user" "$home" "${home}/.cargo/bin/rustc" --version 2>/dev/null </dev/null | awk '{print $2}' || true
+}
+
+_probe_user_cargo_version() {
+    local user="$1" home="$2"
+    [[ -n "$home" && -x "${home}/.cargo/bin/cargo" ]] || return 0
+    _run_as_rust_user "$user" "$home" "${home}/.cargo/bin/cargo" --version 2>/dev/null </dev/null | awk '{print $2}' || true
+}
+
 phase_detection() {
     log_step "Phase 1/10: System Detection"
 
@@ -847,7 +1085,7 @@ phase_detection() {
         log_warning "Composer not found"
     fi
 
-    local cargo_bin="" rustc_bin=""
+    local cargo_ver="" rust_probe_user="" rust_probe_home=""
     local _build_user="${DEPLOY_USER:-${SUDO_USER:-}}"
     local _build_home=""
     if [[ -n "$_build_user" ]]; then
@@ -855,31 +1093,31 @@ phase_detection() {
     fi
     # Prefer the actual build user's rustup toolchain over system /usr/bin (Ubuntu apt ships rustc 1.75).
     if [[ -n "$_build_home" && -x "${_build_home}/.cargo/bin/cargo" ]]; then
-        cargo_bin="${_build_home}/.cargo/bin/cargo"
-        rustc_bin="${_build_home}/.cargo/bin/rustc"
-        export PATH="${_build_home}/.cargo/bin:${PATH}"
+        rust_probe_user="$_build_user"
+        rust_probe_home="$_build_home"
     elif [[ -n "${SUDO_USER:-}" ]]; then
         local real_home
         real_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)
         if [[ -x "${real_home}/.cargo/bin/cargo" ]]; then
-            cargo_bin="${real_home}/.cargo/bin/cargo"
-            rustc_bin="${real_home}/.cargo/bin/rustc"
-            export PATH="${real_home}/.cargo/bin:${PATH}"
+            rust_probe_user="$SUDO_USER"
+            rust_probe_home="$real_home"
         fi
     fi
-    if [[ -z "$cargo_bin" ]] && command -v cargo &>/dev/null; then
-        cargo_bin="$(command -v cargo)"
-        rustc_bin="$(command -v rustc 2>/dev/null || true)"
-    fi
-    if [[ -n "$cargo_bin" ]]; then
+
+    if [[ -n "$rust_probe_home" ]]; then
         HAS_CARGO=true
-        local cargo_ver
-        cargo_ver=$($cargo_bin --version 2>/dev/null </dev/null | awk '{print $2}')
-        if [[ -n "$rustc_bin" && -x "$rustc_bin" ]]; then
-            RUSTC_VERSION=$($rustc_bin --version 2>/dev/null </dev/null | awk '{print $2}')
-        elif command -v rustc &>/dev/null; then
-            RUSTC_VERSION=$(rustc --version 2>/dev/null </dev/null | awk '{print $2}')
+        export PATH="${rust_probe_home}/.cargo/bin:${PATH}"
+        cargo_ver=$(_probe_user_cargo_version "$rust_probe_user" "$rust_probe_home")
+        RUSTC_VERSION=$(_probe_user_rustc_version "$rust_probe_user" "$rust_probe_home")
+    elif command -v cargo &>/dev/null; then
+        HAS_CARGO=true
+        cargo_ver=$(cargo --version 2>/dev/null </dev/null | awk '{print $2}' || true)
+        if command -v rustc &>/dev/null; then
+            RUSTC_VERSION=$(rustc --version 2>/dev/null </dev/null | awk '{print $2}' || true)
         fi
+    fi
+
+    if [[ "$HAS_CARGO" == "true" ]]; then
         if _version_ge "$RUSTC_VERSION" "$MIN_RUST_VERSION"; then
             HAS_CARGO_MSRV=true
             log_success "cargo ${cargo_ver:-unknown} / rustc ${RUSTC_VERSION} (>= ${MIN_RUST_VERSION} OK)"
@@ -1209,6 +1447,8 @@ apply_constellation_wireguard() {
             || { log_error "Could not install wireguard-tools"; return 1; }
     fi
     install -d -m 700 /etc/wireguard 2>/dev/null || true
+    track_path_if_new "$wg_conf"
+    track_service_if_new "wg-quick@wg-geodineum"
     printf '%s\n' "$CONSTELLATION_WG_CONF_TEXT" > "$wg_conf"
     chmod 600 "$wg_conf" 2>/dev/null || true
     systemctl enable --now wg-quick@wg-geodineum 2>/dev/null || true
@@ -1722,7 +1962,7 @@ phase_prerequisites() {
         local _have_user_rustup=false
         local _user_rustc_ver=""
         if [[ -n "$rust_home" && -x "${rust_home}/.cargo/bin/rustc" ]]; then
-            _user_rustc_ver=$("${rust_home}/.cargo/bin/rustc" --version 2>/dev/null </dev/null | awk '{print $2}')
+            _user_rustc_ver=$(_probe_user_rustc_version "$rust_user" "$rust_home")
             [[ -x "${rust_home}/.cargo/bin/rustup" ]] && _have_user_rustup=true
             if _version_ge "$_user_rustc_ver" "$MIN_RUST_VERSION"; then
                 HAS_CARGO=true
@@ -1737,23 +1977,29 @@ phase_prerequisites() {
 
         if [[ "$_need_rust_install" == "true" ]]; then
             if [[ "$_have_user_rustup" == "true" ]]; then
-                log_info "Updating Rust toolchain for '${rust_user}' via rustup (have ${_user_rustc_ver:-unknown}, need >= ${MIN_RUST_VERSION})"
+                log_info "Updating Rust toolchain for '${rust_user}' via rustup (have ${_user_rustc_ver:-no default toolchain}, need >= ${MIN_RUST_VERSION})"
                 if [[ "$DRY_RUN" == "true" ]]; then
-                    log_dry "sudo -H -u ${rust_user} ${rust_home}/.cargo/bin/rustup update stable"
+                    log_dry "rustup toolchain install stable && rustup default stable (as ${rust_user})"
                 elif confirm "Update Rust toolchain for '${rust_user}' via rustup?"; then
-                    sudo -H -u "$rust_user" "${rust_home}/.cargo/bin/rustup" update stable || {
-                        log_error "rustup update failed for '${rust_user}'"
-                        exit 1
+                    _run_as_rust_user "$rust_user" "$rust_home" \
+                        "${rust_home}/.cargo/bin/rustup" toolchain install stable || {
+                        log_error "rustup toolchain install stable failed for '${rust_user}'"
+                        return 1
+                    }
+                    _run_as_rust_user "$rust_user" "$rust_home" \
+                        "${rust_home}/.cargo/bin/rustup" default stable || {
+                        log_error "rustup default stable failed for '${rust_user}'"
+                        return 1
                     }
                     export PATH="${rust_home}/.cargo/bin:${PATH}"
-                    _user_rustc_ver=$("${rust_home}/.cargo/bin/rustc" --version 2>/dev/null </dev/null | awk '{print $2}')
+                    _user_rustc_ver=$(_probe_user_rustc_version "$rust_user" "$rust_home")
                     if _version_ge "$_user_rustc_ver" "$MIN_RUST_VERSION"; then
                         HAS_CARGO=true
                         HAS_CARGO_MSRV=true
                         log_success "Rust updated for ${rust_user}: rustc ${_user_rustc_ver}"
                     else
-                        log_error "rustc ${_user_rustc_ver:-unknown} still below required ${MIN_RUST_VERSION}"
-                        exit 1
+                        log_error "rustc ${_user_rustc_ver:-unknown} (as ${rust_user}) still below required ${MIN_RUST_VERSION}"
+                        return 1
                     fi
                 else
                     log_warning "Skipping Rust update — daemon build requires rustc >= ${MIN_RUST_VERSION}"
@@ -1766,25 +2012,28 @@ phase_prerequisites() {
                     if [[ -z "$rust_home" ]]; then
                         log_error "Cannot determine home directory for user '${rust_user}'"
                         log_info "Install Rust manually: https://rustup.rs"
-                        exit 1
+                        return 1
                     else
-                        sudo -H -u "$rust_user" bash -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable' || {
+                        _run_as_rust_user "$rust_user" "$rust_home" \
+                            bash -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable' || {
                             log_error "Rust installation failed"
                             log_info "Install manually: https://rustup.rs"
-                            exit 1
+                            return 1
                         }
                         export PATH="${rust_home}/.cargo/bin:${PATH}"
                         if [[ -x "${rust_home}/.cargo/bin/cargo" ]]; then
                             HAS_CARGO=true
-                            _user_rustc_ver=$("${rust_home}/.cargo/bin/rustc" --version 2>/dev/null </dev/null | awk '{print $2}')
+                            _user_rustc_ver=$(_probe_user_rustc_version "$rust_user" "$rust_home")
                             if _version_ge "$_user_rustc_ver" "$MIN_RUST_VERSION"; then
                                 HAS_CARGO_MSRV=true
                                 log_success "Rust installed for ${rust_user}: rustc ${_user_rustc_ver}"
                             else
-                                log_warning "Installed rustc ${_user_rustc_ver:-unknown} < ${MIN_RUST_VERSION}"
+                                log_error "Installed rustc ${_user_rustc_ver:-unknown} (as ${rust_user}) < ${MIN_RUST_VERSION}"
+                                return 1
                             fi
                         else
-                            log_warning "Rust installed but ${rust_home}/.cargo/bin/cargo not found"
+                            log_error "Rust installed but ${rust_home}/.cargo/bin/cargo not found"
+                            return 1
                         fi
                     fi
                 else
@@ -2035,6 +2284,7 @@ ensure_canonical_valkey_unit() {
         return 1
     fi
 
+    track_service_if_new "valkey-gnode"
     cat > "$unit_path" <<UNIT_EOF
 [Unit]
 Description=Valkey In-Memory Data Store (Geodineum / gNode)
@@ -2121,6 +2371,16 @@ install_valkey_from_source() {
         rm -rf "$tmp"
         return 1
     fi
+
+    # Track ValKey resources in the parent shell (before entering the build subshell).
+    track_path_if_new /usr/local/bin/valkey-server
+    track_path_if_new /usr/local/bin/valkey-cli
+    track_path_if_new /etc/valkey
+    track_path_if_new /var/lib/valkey
+    track_path_if_new /var/log/valkey
+    track_service_if_new "valkey-gnode"
+    txn_groupadd valkey || true
+    txn_useradd valkey --system --gid valkey --no-create-home --shell /usr/sbin/nologin || true
 
     (
         cd "$tmp"
@@ -3095,6 +3355,7 @@ fetch_extension() {
     local branch="${GEODINEUM_BRANCH:-}"
     local branch_label="${branch:-<default>}"
 
+    track_path_if_new "$ext_parent"
     install -d -m 0755 -o "${DEPLOY_USER:-root}" -g gnode "$ext_parent" 2>/dev/null \
         || install -d -m 0755 "$ext_parent"
 
@@ -3140,6 +3401,7 @@ fetch_extension() {
         log_error "Failed to clone ${ext_repo} (git exit ${clone_rc})"
         return 1
     fi
+    INSTALLED_REPOS+=("$ext_dir")
     log_success "${ext_dir_name} cloned"
 }
 
@@ -3176,6 +3438,7 @@ install_self_to_opt() {
                 fi
             else
                 log_info "Cloning installer from ${origin_url} → ${target} (branch: ${branch:-<default>})"
+                track_path_if_new "$target"
                 local clone_argv=(/usr/bin/git clone)
                 [[ -n "$branch" ]] && clone_argv+=(--branch "$branch")
                 clone_argv+=(-- "$origin_url" "$target")
@@ -3203,6 +3466,7 @@ install_self_via_rsync() {
             return 1
         }
     fi
+    track_path_if_new "$target"
     mkdir -p "$target"
     rsync -a --exclude=".git" --delete "${source}/" "${target}/"
     chown -R root:geodineum "$target" 2>/dev/null || true
@@ -3644,6 +3908,8 @@ build_component() {
             if [[ "$SKIP_LOCAL_VALKEY" == "true" ]]; then
                 log_info "Remote ValKey worker — skipping local valkey-backup.timer (master backs up ValKey)"
             else
+                track_service_if_new "valkey-backup.service"
+                track_service_if_new "valkey-backup.timer"
                 cat > /etc/systemd/system/valkey-backup.service << BAKSVC
 [Unit]
 Description=ValKey RDB Backup for Geodineum
@@ -3698,6 +3964,7 @@ BAKTMR
 
             _bak_lr_conf="${install_dir}/config/logrotate/logrotate-geodineum.conf"
             if [[ -f "$_bak_lr_conf" ]]; then
+                track_path_if_new /etc/logrotate.d/geodineum
                 install -m 0644 -o root -g root "$_bak_lr_conf" /etc/logrotate.d/geodineum 2>/dev/null && \
                     log_success "Log rotation configured (/etc/logrotate.d/geodineum)" || \
                     log_warning "Log rotation install had issues"
@@ -4316,6 +4583,9 @@ phase_services() {
         local service_script="${GNODE_SCRIPTS}/install-gnode-service.sh"
         if [[ -x "$service_script" ]]; then
             log_info "Installing gNode systemd service..."
+            track_service_if_new "gnode-daemon"
+            track_path_if_new /var/lib/geodineum
+            track_path_if_new /var/lib/geodineum/horon
             # The node id must be unique and survive role changes, so it is never a role like "master".
             if [[ -z "$GNODE_NODE_ID" ]]; then
                 GNODE_NODE_ID="$(hostname -s 2>/dev/null || echo unknown-node)"
@@ -4334,6 +4604,8 @@ phase_services() {
 
         if [[ -x "${INSTALL_ROOT}/Geodineum-COMMS/target/release/geodineum-comms" ]]; then
             local comms_service="/etc/systemd/system/geodineum-comms.service"
+            track_service_if_new "geodineum-comms"
+            track_path_if_new /var/lib/geodineum-comms
 
             # The daemon writes /var/lib/geodineum-comms; it only reads its root-owned env files.
             mkdir -p /var/lib/geodineum-comms 2>/dev/null || true
@@ -4849,10 +5121,18 @@ main() {
         exit 1
     fi
 
-    # ── Installation logging ──────────────────────────────────
-    # Everything on stdout lands in the log, so phases never print secrets.
+    # ── Transactional guard & installation logging ────────────
+    # Arm the EXIT/INT/TERM rollback trap BEFORE Phase 0 creates any users,
+    # groups, or /etc/geodineum files so ANY failure (or user cancellation)
+    # restores the system cleanly.
     local LOG_DIR="/var/log/geodineum"
     local LOG_FILE="${LOG_DIR}/install-$(date +%Y%m%d-%H%M%S).log"
+    if [[ "$DRY_RUN" != "true" ]]; then
+        TXN_ACTIVE="true"
+        trap _txn_on_exit EXIT
+        trap rollback_on_interrupt INT TERM
+        track_path_if_new "$LOG_DIR"
+    fi
     mkdir -p "$LOG_DIR" 2>/dev/null || true
 
     if [[ "$DRY_RUN" != "true" ]] && [[ -d "$LOG_DIR" ]]; then
@@ -4989,81 +5269,9 @@ main() {
         log_info "Dry run mode — showing what would happen"
         echo ""
     elif ! confirm "Proceed with installation?"; then
-        log_info "Cancelled"
+        log_info "Cancelled — undoing Phase 0 setup"
         exit 0
     fi
-
-    # ── Rollback on fatal failure ────────────────────────────
-    # Removes only what this run created; prerequisites (apt, Rust, PHP) stay for the retry.
-    INSTALLED_REPOS=()
-    INSTALLED_SERVICES=()
-    INSTALLED_PATHS=()
-
-    # Call before creating the path: it is tracked only if it does not exist yet.
-    track_path_if_new() {
-        local p="$1"
-        [[ -z "$p" ]] && return 0
-        [[ "${DRY_RUN:-false}" == "true" ]] && return 0
-        [[ -e "$p" ]] || INSTALLED_PATHS+=("$p")
-    }
-
-    rollback() {
-        echo ""
-        log_error "Installation failed — rolling back geodineum components"
-        log_info "Prerequisites (apt, Rust, PHP) are preserved for retry"
-        echo ""
-
-        # Services first, so they release the paths removed below.
-        for svc in "${INSTALLED_SERVICES[@]}"; do
-            if systemctl is-enabled "$svc" 2>/dev/null; then
-                log_info "Disabling: ${svc}"
-                systemctl stop "$svc" 2>/dev/null || true
-                systemctl disable "$svc" 2>/dev/null || true
-            fi
-            rm -f "/etc/systemd/system/${svc}.service" "/etc/systemd/system/${svc}.timer" 2>/dev/null
-        done
-        [[ ${#INSTALLED_SERVICES[@]} -gt 0 ]] && systemctl daemon-reload 2>/dev/null || true
-
-        for repo_dir in "${INSTALLED_REPOS[@]}"; do
-            if [[ -d "$repo_dir" ]]; then
-                log_info "Removing: ${repo_dir}"
-                rm -rf "$repo_dir"
-            fi
-        done
-
-        # Reverse order: children before their parents.
-        local _idx _p
-        for (( _idx=${#INSTALLED_PATHS[@]}-1 ; _idx>=0 ; _idx-- )); do
-            _p="${INSTALLED_PATHS[$_idx]}"
-            if [[ -e "$_p" ]]; then
-                log_info "Removing: ${_p}"
-                rm -rf "$_p"
-            fi
-        done
-
-        rm -f /usr/local/bin/geodineum /usr/local/bin/gcli 2>/dev/null
-
-        # Only when the checkout it runs is gone: a failed re-install keeps a working sweep.
-        if [[ ! -f "${INSTALL_ROOT}/Geodineum/scripts/geodeploy-orchestrator" ]] \
-                && crontab -l 2>/dev/null | grep -c "geodeploy-orchestrator" >/dev/null; then
-            log_info "Removing the deploy sweep from root's crontab"
-            crontab -l 2>/dev/null | grep -v "geodeploy-orchestrator" | crontab - 2>/dev/null || true
-        fi
-
-        echo ""
-        log_info "Rollback complete. Re-run: sudo ./install.sh"
-        if [[ -n "${LOG_FILE:-}" ]] && [[ -f "${LOG_FILE:-}" ]]; then
-            log_info "Log: ${LOG_FILE}"
-        fi
-    }
-
-    rollback_on_interrupt() {
-        echo ""
-        log_error "Installation interrupted (signal received) — rolling back"
-        rollback
-        exit 130
-    }
-    trap rollback_on_interrupt INT TERM
 
     # Track component fetches for rollback
     eval "_fetch_component_orig() $(declare -f fetch_component | tail -n +2)"
@@ -5083,20 +5291,22 @@ main() {
     }
 
     if [[ -n "${CONSTELLATION_WG_CONF_TEXT:-}" ]]; then
-        apply_constellation_wireguard || { rollback; exit 1; }
+        apply_constellation_wireguard || exit 1
     fi
     if ! run_phase "Prerequisites" phase_prerequisites true "${resolved[@]}"; then
-        rollback; exit 1
+        exit 1
     fi
     if ! run_phase "ValKey Setup" phase_valkey true "${resolved[@]}"; then
-        rollback; exit 1
+        exit 1
     fi
     if ! run_phase "Component Fetch" phase_fetch true "${resolved[@]}"; then
-        rollback; exit 1
+        exit 1
     fi
-    run_phase "Build" phase_build false "${resolved[@]}"
+    if ! run_phase "Build" phase_build true "${resolved[@]}"; then
+        exit 1
+    fi
     if ! run_phase "Configuration" phase_config true "${resolved[@]}"; then
-        rollback; exit 1
+        exit 1
     fi
     # Only shred the one-shot join bundle AFTER Phase 7 has persisted credentials to disk.
     if [[ -n "${JOIN_BUNDLE:-}" && -f "$JOIN_BUNDLE" && "$DRY_RUN" != "true" ]]; then
@@ -5107,7 +5317,9 @@ main() {
     if [[ "$VALKEY_REPLICA" == "true" ]]; then
         run_phase "ValKey Replica" configure_valkey_replica false "${resolved[@]}"
     fi
-    run_phase "Services" phase_services false "${resolved[@]}"
+    if ! run_phase "Services" phase_services true "${resolved[@]}"; then
+        exit 1
+    fi
     run_phase "Lua Functions" phase_functions false "${resolved[@]}"
 
     if printf '%s\n' "${resolved[@]}" | grep -q 'gcore'; then
@@ -5140,6 +5352,8 @@ main() {
     fi
 
     if [[ -f "${INSTALL_ROOT}/Geodineum/geodineum" ]] && [[ "$DRY_RUN" != "true" ]]; then
+        track_path_if_new /usr/local/bin/geodineum
+        track_path_if_new /usr/local/bin/gcli
         ln -sf "${INSTALL_ROOT}/Geodineum/geodineum" /usr/local/bin/geodineum 2>/dev/null && \
             log_success "CLI installed: /usr/local/bin/geodineum"
         ln -sf "${INSTALL_ROOT}/Geodineum/geodineum" /usr/local/bin/gcli 2>/dev/null && \
@@ -5172,7 +5386,7 @@ main() {
                 fi
                 if ! crontab -l 2>/dev/null | grep -c "geodeploy-orchestrator" >/dev/null; then
                     { crontab -l 2>/dev/null || true; echo "$cron_line"; } | crontab - 2>/dev/null && \
-                        log_success "Geodeploy cron installed (every 5 min, root's crontab)" || \
+                        { INSTALLED_CRON="true"; log_success "Geodeploy cron installed (every 5 min, root's crontab)"; } || \
                         log_warning "Could not install cron — add to root's crontab: ${cron_line}"
                 else
                     log_info "Geodeploy cron already installed"
@@ -5188,6 +5402,7 @@ main() {
 
         local sudoers_tpl="${INSTALL_ROOT}/Geodineum/templates/sudoers-geodeploy.tpl"
         if [[ -f "$sudoers_tpl" ]]; then
+            track_path_if_new /etc/sudoers.d/geodineum-deploy
             sed "s|{{DEPLOY_USER}}|${DEPLOY_USER}|g" "$sudoers_tpl" > /etc/sudoers.d/geodineum-deploy
             chmod 440 /etc/sudoers.d/geodineum-deploy
             if visudo -cf /etc/sudoers.d/geodineum-deploy &>/dev/null; then
@@ -5210,8 +5425,10 @@ main() {
         prompt_setup_service
     fi
 
-    # A Ctrl-C from here on must not roll back a finished install.
-    trap - INT TERM
+    # Transaction commit: all install phases succeeded, so EXIT / Ctrl-C from
+    # here on must NOT roll back the finished installation.
+    TXN_COMMITTED="true"
+    trap - EXIT INT TERM
 
     print_summary "${resolved[@]}"
 }
