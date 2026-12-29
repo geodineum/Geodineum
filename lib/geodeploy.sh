@@ -124,7 +124,12 @@ geodeploy_log() {
 _gd_owner_of() { /usr/bin/stat -c %U "$1" 2>/dev/null; }
 
 geodeploy_checkout_owner() {
-    if [[ "$(_gd_owner_of "${1%/}/.git")" == root ]]; then echo root; else echo "$GEODEPLOY_DEPLOY_USER"; fi
+    local owner
+    owner="$(_gd_owner_of "${1%/}/.git")"
+    case "$owner" in
+        root|geodeploy) echo "$owner" ;;
+        *)              echo "$GEODEPLOY_DEPLOY_USER" ;;
+    esac
 }
 
 # Run as <user> with that user's HOME and toolchain; never run git as root in a checkout another account owns.

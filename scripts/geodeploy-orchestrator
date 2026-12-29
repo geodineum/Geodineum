@@ -95,6 +95,7 @@ geodeploy_fix_bak_perms "${GEODINEUM_ROOT}/Geodineum-BAK" || geodeploy_log "fix_
 CORE_REPOS=(
     "gNode|main"
     "gNode-Client|main"
+    "gNode-ClientRS|main"
     "Geodineum-COMMS|main"
     "gCore|main"
     "gTemplate|main"
