@@ -169,9 +169,9 @@ cmd_node_add() {
     done
     [[ -n "$name" && -n "$endpoint" ]] || { usage_node; exit 2; }
     _nd_name_ok "$name" || { log_error "'$name' is not a usable node id (lowercase letters, digits, -)"; exit 2; }
-    [[ "$endpoint" == roaming && ( -n "$pubkey" || "$tier" == admin ) ]] \
+    [[ "$endpoint" == roaming ]] \
         || [[ "$endpoint" =~ ^[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] \
-        || { log_error "Endpoint must be <ip-or-host>:<wireguard-port>, e.g. 192.168.1.20:51820 or 203.0.113.7:51820 (roaming allowed with --pubkey or --tier admin)"; exit 2; }
+        || { log_error "Endpoint must be <ip-or-host>:<wireguard-port> or 'roaming' (for NATted/intermittent nodes), e.g. 192.168.1.20:51820, 203.0.113.7:51820, or roaming"; exit 2; }
     [[ -z "$pubkey" || "$pubkey" =~ ^[A-Za-z0-9+/]{42,43}=$ ]] || { log_error "--pubkey is not a WireGuard public key"; exit 2; }
     case "$tier" in ""|web|full|compute|replica|admin|comms|vault) ;; *) log_error "--tier must be web, full, compute, replica, admin, comms or vault"; exit 2 ;; esac
     require_sudo "Adding a node"
