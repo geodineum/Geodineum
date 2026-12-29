@@ -82,9 +82,12 @@ VALKEY_INSTALL_METHOD=""  # native | docker | none (override Phase 4 prompt)
 CLI_DEPLOY_USER="${GEODINEUM_DEPLOY_USER:-}"
 ENABLE_AUTO_DEPLOY="${GEODINEUM_AUTO_DEPLOY:-false}"
 # Wizard state
-DEPLOY_TIER=""            # web | full | compute | replica (when joining constellation)
+DEPLOY_TIER=""            # web | full | compute | replica | admin | comms | vault | volunteer-gpu
 MASTER_IP=""              # constellation master's VPN IP (non-interactive join)
 JOIN_BUNDLE=""            # file written by `geodineum node add` on the master
+VOLUNTEER_INVITE=""       # single-use gmj1:... token for --deploy-tier volunteer-gpu (MAN-014 A4)
+VOLUNTEER_BROKER=""       # DMZ HTTPS broker URL override for volunteer GPU
+VOLUNTEER_SCHEDULE=""     # off-hours schedule window for volunteer GPU (e.g. 23:00-08:00)
 VALKEY_REPLICA="false"    # true if this node runs a ValKey replica
 SKIP_LOCAL_VALKEY="false" # true if using remote ValKey only (web / full / compute node)
 CONSTELLATION_DAEMON_PW=""  # master's valkey_daemon.password, pasted during a join install
@@ -370,9 +373,12 @@ usage() {
     echo "  --deploy-user <user>    Deploy user owning source trees (default: invoking user)"
     echo "  --install-root <path>   Production install location (default: /opt/geodineum)"
     echo "  --constellation-name <n> Name of a new constellation (default: geodineum; a-z, 0-9, _)"
-    echo "  --deploy-tier <tier>    web, full, compute, replica, admin, comms, or vault (join constellation)"
+    echo "  --deploy-tier <tier>    web, full, compute, replica, admin, comms, vault, or volunteer-gpu"
     echo "  --master-ip <ip>        Constellation master's VPN IP (with --deploy-tier; e.g. 10.66.0.1)"
     echo "  --join <bundle>         Join the constellation whose master ran 'geodineum node add' (the file it wrote)"
+    echo "  --volunteer-invite <t>  Zero-trust volunteer GPU join with single-use gmj1:... token (MAN-014; 0 ValKey/0 WG)"
+    echo "  --broker <https://...>  GeoMesh DMZ broker URL for --deploy-tier volunteer-gpu (default: https://mesh.geodineum.com)"
+    echo "  --schedule <window>     Off-hours window for volunteer GPU, e.g. 23:00-08:00 (default: always)"
     echo "  --site <domain>         (Legacy/retired) Deploy a WordPress site after install"
     echo "  --theme <name>          (Legacy/retired) WordPress child theme (e.g. gcube)"
     echo "  --env <environment>     DTAP: testing, staging, acceptance, production (default: the site's recorded one; a new site: testing)"
@@ -449,6 +455,9 @@ parse_args() {
             --deploy-tier)  DEPLOY_TIER="$2"; shift 2 ;;
             --master-ip)    MASTER_IP="$2"; shift 2 ;;
             --join)         JOIN_BUNDLE="$2"; shift 2 ;;
+            --volunteer-invite) VOLUNTEER_INVITE="$2"; DEPLOY_TIER="volunteer-gpu"; shift 2 ;;
+            --broker)       VOLUNTEER_BROKER="$2"; shift 2 ;;
+            --schedule)     VOLUNTEER_SCHEDULE="$2"; shift 2 ;;
             --install-root) INSTALL_ROOT="$2"; shift 2 ;;
             --branch)       GEODINEUM_BRANCH="$2"; shift 2 ;;
             --enable-auto-deploy) ENABLE_AUTO_DEPLOY=true; shift ;;
@@ -625,8 +634,13 @@ apply_deploy_tier() {
             log_info "Deploy tier: admin (roaming operator workstation — zero daemons, zero web server)"
             return 0
             ;;
+        volunteer-gpu|shard-volunteer|compute-only)
+            SKIP_LOCAL_VALKEY="true"
+            log_info "Deploy tier: ${DEPLOY_TIER} (zero-trust volunteer GPU — ZERO ValKey, ZERO WireGuard, DMZ HTTPS only)"
+            return 0
+            ;;
         *)
-            log_error "Unknown --deploy-tier: ${DEPLOY_TIER} (expected: web | full | compute | replica | admin | comms | vault)"
+            log_error "Unknown --deploy-tier: ${DEPLOY_TIER} (expected: web | full | compute | replica | admin | comms | vault | volunteer-gpu)"
             exit 1
             ;;
     esac
@@ -1344,6 +1358,14 @@ wizard_constellation_wireguard_prep() {
     fi
     chmod 600 "$wg_conf" 2>/dev/null || true
     log_info "Saved ${wg_conf} — bringing the tunnel up..."
+    if [[ -f "${SCRIPT_DIR}/scripts/install-wg-resilience.sh" ]]; then
+        track_path_if_new "/etc/systemd/system/wg-quick@wg-geodineum.service.d/resilience.conf"
+        track_path_if_new "/usr/local/lib/geodineum/wg-watchdog.sh"
+        track_path_if_new "/etc/systemd/system/geodineum-wg-watchdog.service"
+        track_path_if_new "/etc/systemd/system/geodineum-wg-watchdog.timer"
+        track_service_if_new "geodineum-wg-watchdog.timer"
+        bash "${SCRIPT_DIR}/scripts/install-wg-resilience.sh" --master-ip "$master_ip" >/dev/null 2>&1 || true
+    fi
     systemctl enable --now wg-quick@wg-geodineum 2>/dev/null || true
     if ping -c2 -W2 "$master_ip" >/dev/null 2>&1; then
         log_success "WireGuard tunnel up — master ${master_ip} reachable over the VPN"
@@ -1497,6 +1519,14 @@ apply_constellation_wireguard() {
     track_service_if_new "wg-quick@wg-geodineum"
     printf '%s\n' "$CONSTELLATION_WG_CONF_TEXT" > "$wg_conf"
     chmod 600 "$wg_conf" 2>/dev/null || true
+    if [[ -f "${SCRIPT_DIR}/scripts/install-wg-resilience.sh" ]]; then
+        track_path_if_new "/etc/systemd/system/wg-quick@wg-geodineum.service.d/resilience.conf"
+        track_path_if_new "/usr/local/lib/geodineum/wg-watchdog.sh"
+        track_path_if_new "/etc/systemd/system/geodineum-wg-watchdog.service"
+        track_path_if_new "/etc/systemd/system/geodineum-wg-watchdog.timer"
+        track_service_if_new "geodineum-wg-watchdog.timer"
+        bash "${SCRIPT_DIR}/scripts/install-wg-resilience.sh" --master-ip "$master_ip" >/dev/null 2>&1 || true
+    fi
     systemctl enable --now wg-quick@wg-geodineum 2>/dev/null || true
     if ping -c2 -W2 "$master_ip" >/dev/null 2>&1; then
         log_success "WireGuard tunnel up — master ${master_ip} reachable over the VPN"
@@ -5285,6 +5315,23 @@ main() {
             fi
         fi
     }
+
+    # Zero-trust volunteer GPU node (MAN-014 A4): ZERO deploy user, ZERO ValKey, ZERO WireGuard,
+    # ZERO private repos — delegate immediately to scripts/geomesh-join.sh before Phase 0.
+    case "${DEPLOY_TIER:-}" in
+        volunteer-gpu|shard-volunteer|compute-only)
+            local _vmode="shard-volunteer"
+            [[ "$DEPLOY_TIER" == "compute-only" ]] && _vmode="compute-only"
+            local _vargs=(join --mode "$_vmode")
+            [[ -n "${VOLUNTEER_INVITE:-}" ]]   && _vargs+=(--invite "$VOLUNTEER_INVITE")
+            [[ -n "${VOLUNTEER_BROKER:-}" ]]   && _vargs+=(--broker "$VOLUNTEER_BROKER")
+            [[ -n "${VOLUNTEER_SCHEDULE:-}" ]] && _vargs+=(--schedule "$VOLUNTEER_SCHEDULE")
+            [[ "$YES_MODE" == "true" ]]        && _vargs+=(--yes)
+            [[ "$DRY_RUN" == "true" ]]         && _vargs+=(--dry-run)
+            log_info "Delegating --deploy-tier ${DEPLOY_TIER} to scripts/geomesh-join.sh (zero-trust volunteer GPU sandbox)"
+            exec bash "${SCRIPT_DIR}/scripts/geomesh-join.sh" "${_vargs[@]}"
+            ;;
+    esac
 
     # Parse --join bundle (read-only) BEFORE Phase 0 so DEPLOY_TIER, MASTER_IP, and GNODE_NODE_ID
     # are known early, and NEVER mutate WireGuard or shred the bundle during --dry-run or before confirmation.

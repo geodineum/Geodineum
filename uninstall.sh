@@ -717,13 +717,24 @@ phase_web_and_system_cleanup() {
         fi
         if [[ "$wg_present" == "true" ]]; then
             if [[ "$DRY_RUN" == "true" ]] || confirm "Stop and remove constellation WireGuard tunnel (wg-geodineum)?" y; then
+                do_or_dry "systemctl disable --now geodineum-wg-watchdog.timer" \
+                    /usr/bin/systemctl disable --now geodineum-wg-watchdog.timer 2>/dev/null || true
                 do_or_dry "systemctl disable --now wg-quick@wg-geodineum.service" \
                     /usr/bin/systemctl disable --now wg-quick@wg-geodineum.service 2>/dev/null || true
-                for wgf in /etc/wireguard/wg-geodineum.conf /etc/wireguard/wg-geodineum.key /etc/wireguard/wg-geodineum.pub; do
+                for wgf in /etc/wireguard/wg-geodineum.conf /etc/wireguard/wg-geodineum.key /etc/wireguard/wg-geodineum.pub \
+                           /etc/systemd/system/wg-quick@wg-geodineum.service.d/resilience.conf \
+                           /etc/systemd/system/geodineum-wg-watchdog.service \
+                           /etc/systemd/system/geodineum-wg-watchdog.timer \
+                           /usr/local/lib/geodineum/wg-watchdog.sh; do
                     if [[ -e "$wgf" ]]; then
                         do_or_dry "rm ${wgf}" /usr/bin/rm -f "$wgf"
                     fi
                 done
+                if [[ -d /etc/systemd/system/wg-quick@wg-geodineum.service.d ]]; then
+                    do_or_dry "rmdir /etc/systemd/system/wg-quick@wg-geodineum.service.d" \
+                        /usr/bin/rmdir /etc/systemd/system/wg-quick@wg-geodineum.service.d 2>/dev/null || true
+                fi
+                do_or_dry "systemctl daemon-reload" /usr/bin/systemctl daemon-reload 2>/dev/null || true
                 if /usr/bin/command -v ufw >/dev/null 2>&1; then
                     do_or_dry "ufw delete allow 51820/udp" /usr/sbin/ufw delete allow 51820/udp 2>/dev/null || true
                     do_or_dry "ufw delete allow in on wg-geodineum to any port 47445 proto tcp" \
