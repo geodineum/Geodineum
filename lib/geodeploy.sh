@@ -233,15 +233,14 @@ geodeploy_set_defaults() {
 # =============================================================================
 # Git operations (supports SSH deploy keys AND per-org read-only HTTPS PATs)
 # =============================================================================
-# Resolve a per-org read-only PAT file for an https://github.com/<org>/... remote:
+# Resolve a per-org read-only PAT file for an https://github.com/<org>/... URL:
 #   1) /etc/geodineum/credentials/github_<org>.pat (e.g. github_geodineum.pat, github_nierto.pat)
 #   2) /etc/geodineum/credentials/github.pat       (shared fallback)
-# Returns 1 for non-HTTPS remotes (SSH deploy keys are untouched) or when no PAT file exists.
-_geodeploy_pat_file_for_remote() {
-    local remote="${1:-origin}"
+# Returns 1 for non-HTTPS URLs (SSH deploy keys are untouched) or when no PAT file exists.
+_geodeploy_pat_file_for_url() {
+    local url="${1:-}"
     local cred_dir="${GEODINEUM_CREDENTIAL_DIR:-/etc/geodineum/credentials}"
-    local url org cand
-    url="$(geodeploy_as_owner git remote get-url "$remote" 2>/dev/null || true)"
+    local org cand
     [[ "$url" =~ ^https://([^/@]+@)?github\.com/([A-Za-z0-9_.-]+)/ ]] || return 1
     org="${BASH_REMATCH[2],,}"
     for cand in "${cred_dir}/github_${org}.pat" "${cred_dir}/github.pat"; do
@@ -253,24 +252,38 @@ _geodeploy_pat_file_for_remote() {
     return 1
 }
 
-# Run `git fetch ...` as checkout owner, injecting an ephemeral 0700 GIT_ASKPASS
-# helper when the remote is https://github.com/<org>/... and a matching PAT file exists.
+_geodeploy_pat_file_for_remote() {
+    local remote="${1:-origin}"
+    local dir="${2:-}"
+    local url=""
+    if [[ -n "$dir" ]]; then
+        url="$(geodeploy_as_owner git -C "$dir" remote get-url "$remote" 2>/dev/null || true)"
+    else
+        url="$(geodeploy_as_owner git remote get-url "$remote" 2>/dev/null || true)"
+    fi
+    _geodeploy_pat_file_for_url "$url"
+}
+
+# Run a network git command (`fetch`, `clone`, etc.) as <owner>, always non-interactive
+# (GIT_TERMINAL_PROMPT=0) and injecting an ephemeral 0700 GIT_ASKPASS helper when the
+# target URL is https://github.com/<org>/... and a matching PAT file exists.
 # Never writes tokens to .git/config, argv, or logs; write-before-chown safe under fs.protected_regular=2.
-_geodeploy_git_fetch_with_auth() {
-    local remote="$1"; shift
+_geodeploy_git_net_with_auth() {
+    local owner="$1"
+    local url="$2"
+    shift 2
     local pat_file=""
-    pat_file="$(_geodeploy_pat_file_for_remote "$remote" 2>/dev/null || true)"
+    pat_file="$(_geodeploy_pat_file_for_url "$url" 2>/dev/null || true)"
     if [[ -z "$pat_file" ]]; then
-        geodeploy_as_owner env GIT_TERMINAL_PROMPT=0 git fetch "$remote" "$@"
+        geodeploy_run_as "$owner" env GIT_TERMINAL_PROMPT=0 git "$@"
         return $?
     fi
-    local tok owner askpass rc=0
+    local tok askpass rc=0
     tok="$(tr -d '\r\n' < "$pat_file" 2>/dev/null || true)"
     if [[ -z "$tok" ]]; then
-        geodeploy_as_owner env GIT_TERMINAL_PROMPT=0 git fetch "$remote" "$@"
+        geodeploy_run_as "$owner" env GIT_TERMINAL_PROMPT=0 git "$@"
         return $?
     fi
-    owner="${_GD_RUN_AS:-$GEODEPLOY_DEPLOY_USER}"
     askpass="$(/usr/bin/mktemp /tmp/.geodeploy-fetch-askpass.XXXXXX)"
     /bin/chmod 0700 "$askpass"
     {
@@ -283,9 +296,17 @@ _geodeploy_git_fetch_with_auth() {
     if [[ "$(/usr/bin/id -u)" -eq 0 && "$owner" != "root" ]]; then
         /bin/chown "$owner" "$askpass" 2>/dev/null || true
     fi
-    geodeploy_as_owner env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git fetch "$remote" "$@" || rc=$?
+    geodeploy_run_as "$owner" env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git "$@" || rc=$?
     /bin/rm -f "$askpass"
     return "$rc"
+}
+
+_geodeploy_git_fetch_with_auth() {
+    local remote="$1"; shift
+    local owner="${_GD_RUN_AS:-$GEODEPLOY_DEPLOY_USER}"
+    local url=""
+    url="$(geodeploy_run_as "$owner" git remote get-url "$remote" 2>/dev/null || true)"
+    _geodeploy_git_net_with_auth "$owner" "$url" fetch "$remote" "$@"
 }
 
 geodeploy_fetch() {
@@ -332,11 +353,13 @@ geodeploy_assert_git_guards() {
 
 # An unmanaged checkout is never pulled: fetch its refs only and log it when behind origin.
 geodeploy_report_unmanaged_behind() {
-    local dir="${1%/}" name owner branch behind
+    local dir="${1%/}" name owner branch behind url
     name="$(basename "$dir")"
     owner="$(/usr/bin/stat -c %U "${dir}/.git" 2>/dev/null)" || return 0
+    url="$(_geodeploy_git_as "$owner" -C "$dir" remote get-url origin 2>/dev/null || true)"
     local err
-    err="$(_geodeploy_git_as "$owner" -c core.sshCommand="ssh -o BatchMode=yes -o ConnectTimeout=15" \
+    err="$(_geodeploy_git_net_with_auth "$owner" "$url" \
+        -c core.sshCommand="ssh -o BatchMode=yes -o ConnectTimeout=15" \
         -C "$dir" fetch -q origin 2>&1 >/dev/null)" || {
         geodeploy_log "COVERAGE: ${name} (unmanaged) could not be fetched: $(_geodeploy_redact <<< "$err" | tr '\n' ' ')"
         return 0
@@ -1764,7 +1787,7 @@ for e in d.get('pro', []):
                 label="pro/${comp_type}/${name}"
                 if [[ -e "$pro_dir" ]] || _gd_pro_unmanaged "$label"; then continue; fi
                 _GD_RUN_AS="$GEODEPLOY_DEPLOY_USER"
-                if geodeploy_as_owner git clone --branch "$branch" "$remote" "$pro_dir" 2>> "$GEODEPLOY_LOG"; then
+                if _geodeploy_git_net_with_auth "$_GD_RUN_AS" "$remote" clone --branch "$branch" "$remote" "$pro_dir" 2>> "$GEODEPLOY_LOG"; then
                     geodeploy_log "${label}: CLONE success"
                     if [[ "$comp_type" == "gNode" ]]; then
                         _gd_safe_fs own-tree "$pro_dir" ":gnode" --lchown-symlinks 2>/dev/null || true
