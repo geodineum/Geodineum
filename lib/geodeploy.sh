@@ -231,8 +231,63 @@ geodeploy_set_defaults() {
 }
 
 # =============================================================================
-# Git operations
+# Git operations (supports SSH deploy keys AND per-org read-only HTTPS PATs)
 # =============================================================================
+# Resolve a per-org read-only PAT file for an https://github.com/<org>/... remote:
+#   1) /etc/geodineum/credentials/github_<org>.pat (e.g. github_geodineum.pat, github_nierto.pat)
+#   2) /etc/geodineum/credentials/github.pat       (shared fallback)
+# Returns 1 for non-HTTPS remotes (SSH deploy keys are untouched) or when no PAT file exists.
+_geodeploy_pat_file_for_remote() {
+    local remote="${1:-origin}"
+    local cred_dir="${GEODINEUM_CREDENTIAL_DIR:-/etc/geodineum/credentials}"
+    local url org cand
+    url="$(geodeploy_as_owner git remote get-url "$remote" 2>/dev/null || true)"
+    [[ "$url" =~ ^https://([^/@]+@)?github\.com/([A-Za-z0-9_.-]+)/ ]] || return 1
+    org="${BASH_REMATCH[2],,}"
+    for cand in "${cred_dir}/github_${org}.pat" "${cred_dir}/github.pat"; do
+        if [[ -r "$cand" && -s "$cand" ]]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Run `git fetch ...` as checkout owner, injecting an ephemeral 0700 GIT_ASKPASS
+# helper when the remote is https://github.com/<org>/... and a matching PAT file exists.
+# Never writes tokens to .git/config, argv, or logs; write-before-chown safe under fs.protected_regular=2.
+_geodeploy_git_fetch_with_auth() {
+    local remote="$1"; shift
+    local pat_file=""
+    pat_file="$(_geodeploy_pat_file_for_remote "$remote" 2>/dev/null || true)"
+    if [[ -z "$pat_file" ]]; then
+        geodeploy_as_owner env GIT_TERMINAL_PROMPT=0 git fetch "$remote" "$@"
+        return $?
+    fi
+    local tok owner askpass rc=0
+    tok="$(tr -d '\r\n' < "$pat_file" 2>/dev/null || true)"
+    if [[ -z "$tok" ]]; then
+        geodeploy_as_owner env GIT_TERMINAL_PROMPT=0 git fetch "$remote" "$@"
+        return $?
+    fi
+    owner="${_GD_RUN_AS:-$GEODEPLOY_DEPLOY_USER}"
+    askpass="$(/usr/bin/mktemp /tmp/.geodeploy-fetch-askpass.XXXXXX)"
+    /bin/chmod 0700 "$askpass"
+    {
+        printf '#!/bin/sh\n'
+        printf 'case "$1" in\n'
+        printf '  *Username*|*username*) printf "x-access-token\\n" ;;\n'
+        printf '  *) printf "%%s\\n" %q ;;\n' "$tok"
+        printf 'esac\n'
+    } > "$askpass"
+    if [[ "$(/usr/bin/id -u)" -eq 0 && "$owner" != "root" ]]; then
+        /bin/chown "$owner" "$askpass" 2>/dev/null || true
+    fi
+    geodeploy_as_owner env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git fetch "$remote" "$@" || rc=$?
+    /bin/rm -f "$askpass"
+    return "$rc"
+}
+
 geodeploy_fetch() {
     local branch="$1"
     local remote="${2:-origin}"
@@ -240,14 +295,17 @@ geodeploy_fetch() {
     # The permission sweeps own file modes; git tracking them would show a dirty tree.
     geodeploy_as_owner git config core.fileMode false 2>> "$GEODEPLOY_LOG"
     local err rc=0
-    err="$(geodeploy_as_owner git fetch "$remote" "$branch" 2>&1 >/dev/null)" || rc=$?
+    err="$(_geodeploy_git_fetch_with_auth "$remote" "$branch" 2>&1 >/dev/null)" || rc=$?
     [[ -n "$err" ]] && _geodeploy_redact <<< "$err" >> "$GEODEPLOY_LOG"
     return "$rc"
 }
 
-# Credentials in a URL (scheme://user:secret@host) never reach the log.
+# Credentials in a URL (scheme://user:secret@host) or GitHub PAT shapes never reach the log.
 _geodeploy_redact() {
-    /usr/bin/sed -E 's#(://)[^/@[:space:]]+@#\1#g'
+    /usr/bin/sed -E \
+        -e 's#(://)[^/@[:space:]]+@#\1#g' \
+        -e 's/gh[pousr]_[A-Za-z0-9_]{10,}/***REDACTED_GH_TOKEN***/g' \
+        -e 's/github_pat_[A-Za-z0-9_]{10,}/***REDACTED_GH_PAT***/g'
 }
 
 # Every checkout under GEODINEUM_ROOT: never pushes, never tracks modes. Runs as the checkout's owner.
@@ -1751,7 +1809,7 @@ for e in d.get('pro', []):
         local pro_target
         pro_target="$(geodeploy_target_ref "$label" "$branch")"
         if [[ "$pro_target" != "origin/${branch}" ]]; then
-            geodeploy_as_owner git fetch --tags origin 2>> "$GEODEPLOY_LOG" || true
+            _geodeploy_git_fetch_with_auth origin --tags 2>> "$GEODEPLOY_LOG" || true
         fi
         geodeploy_has_changes "$branch" "$pro_target" || continue
 
@@ -1944,7 +2002,7 @@ geodeploy_repo() {
     local target_ref
     target_ref="$(geodeploy_target_ref "$name" "$branch")"
     if [[ "$target_ref" != "origin/${branch}" ]]; then
-        geodeploy_as_owner git fetch --tags origin 2>> "$GEODEPLOY_LOG" || true
+        _geodeploy_git_fetch_with_auth origin --tags 2>> "$GEODEPLOY_LOG" || true
     fi
 
     if ! geodeploy_has_changes "$branch" "$target_ref"; then
