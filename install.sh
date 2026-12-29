@@ -1352,33 +1352,37 @@ wizard_constellation_wireguard_prep() {
     fi
 }
 
-# Captures the master's ValKey password(s) for daemon tiers; phase_config writes them to disk.
+# Captures per-node ValKey credentials for daemon tiers (manual fallback when no join bundle is used).
 wizard_constellation_credentials() {
     case "$DEPLOY_TIER" in
         full|compute|replica) ;;
         *) return 0 ;;
     esac
 
+    local def_node_user="gnode_node_$(printf '%s' "${GNODE_NODE_ID:-$(hostname -s)}" | tr -c 'a-zA-Z0-9_' '_')"
+
     echo ""
-    echo -e "  ${BOLD}Master ValKey credential${NC}"
-    echo -e "  ${DIM}This node's daemon authenticates to the master's ValKey. On the MASTER, run:${NC}"
-    echo -e "       sudo cat /etc/geodineum/credentials/valkey_daemon.password"
+    echo -e "  ${BOLD}Per-node ValKey credential${NC}"
+    echo -e "  ${DIM}Each joined node uses its own least-privilege ValKey identity (never the master's shared gnode_daemon).${NC}"
+    echo -e "  ${DIM}Easiest: cancel (Ctrl-C) and pass the bundle from 'sudo geodineum node add <name> roaming --tier compute' via --join <bundle>.${NC}"
     echo ""
 
     if [[ "${YES_MODE:-false}" == "true" ]]; then
-        log_info "Non-interactive: place the master's valkey_daemon.password at"
-        log_info "  /etc/geodineum/credentials/valkey_daemon.password before the daemon starts."
+        log_info "Non-interactive: pass --join <bundle> to provision per-node credentials automatically."
         return 0
     fi
 
-    local pw=""
-    read -r -s -p "  Paste the master's valkey_daemon.password (hidden, Enter to skip): " pw || true
+    local nu="" npw=""
+    read -r -p "  Per-node ValKey username [${def_node_user}] (Enter to use default): " nu || true
+    nu="${nu:-$def_node_user}"
+    read -r -s -p "  Paste password for ${nu} (hidden, Enter to skip): " npw || true
     echo ""
-    if [[ -n "$pw" ]]; then
-        CONSTELLATION_DAEMON_PW="$pw"
-        log_success "Daemon credential captured — written during configuration."
+    if [[ -n "$npw" ]]; then
+        CONSTELLATION_NODE_USER="$nu"
+        CONSTELLATION_NODE_PW="$npw"
+        log_success "Per-node credential captured (${CONSTELLATION_NODE_USER}) — written during configuration."
     else
-        log_warning "Skipped — place it at /etc/geodineum/credentials/valkey_daemon.password before the daemon starts."
+        log_warning "Skipped — pass --join <bundle> or place valkey_node.password + node-identity.env before starting gnode-daemon."
     fi
 
     if [[ "$DEPLOY_TIER" == "replica" ]]; then
@@ -1399,7 +1403,21 @@ wizard_constellation_credentials() {
 CONSTELLATION_WG_CONF_TEXT=""
 parse_constellation_bundle() {
     local b64="$1"
-    [[ -f "$b64" ]] && b64="$(tr -d '[:space:]' < "$b64")"
+    # Expand leading ~/ against the invoking user's home (bash `read` does not expand ~, and under sudo HOME=/root).
+    if [[ "$b64" == "~/"* ]]; then
+        local _inv_home="${DEPLOY_HOME:-}"
+        if [[ -z "$_inv_home" && -n "${SUDO_USER:-}" ]]; then
+            _inv_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+        fi
+        _inv_home="${_inv_home:-$HOME}"
+        b64="${_inv_home}/${b64#\~/}"
+    fi
+    if [[ -f "$b64" ]]; then
+        b64="$(tr -d '[:space:]' < "$b64")"
+    elif [[ "$b64" == /* || "$b64" == ./* || "$b64" == *.geodineum-bundle ]]; then
+        log_error "Bundle file not found or unreadable: ${b64}"
+        return 1
+    fi
     local decoded
     decoded="$(printf '%s' "$b64" | base64 -d 2>/dev/null || true)"
     if [[ "$decoded" != *GEODINEUM-CONSTELLATION-BUNDLE* ]]; then
@@ -1541,14 +1559,15 @@ wizard_constellation_join() {
     echo ""
 
     if [[ "${YES_MODE:-false}" != "true" ]]; then
-        local bundle=""
-        read -r -p "  Bundle file path, or the bundle line (Enter to set up manually): " bundle || true
-        if [[ -n "$bundle" ]]; then
+        while true; do
+            local bundle=""
+            read -r -p "  Bundle file path, or the bundle line (Enter to set up manually): " bundle || true
+            [[ -z "$bundle" ]] && break
             if wizard_apply_constellation_bundle "$bundle"; then
                 return 0
             fi
-            log_warning "That wasn't a valid bundle — falling back to manual setup."
-        fi
+            log_warning "Could not load that bundle — check the path and try again, or press Enter for manual setup."
+        done
     fi
 
     wizard_constellation_wireguard_prep
