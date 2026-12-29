@@ -5434,11 +5434,6 @@ main() {
     if ! run_phase "Configuration" phase_config true "${resolved[@]}"; then
         exit 1
     fi
-    # Only shred the one-shot join bundle AFTER Phase 7 has persisted credentials to disk.
-    if [[ -n "${JOIN_BUNDLE:-}" && -f "$JOIN_BUNDLE" && "$DRY_RUN" != "true" ]]; then
-        shred -u "$JOIN_BUNDLE" 2>/dev/null || rm -f "$JOIN_BUNDLE"
-        log_info "Join bundle shredded after persisting credentials"
-    fi
     # Configure ValKey replica AFTER gNode is fetched and valkey_replica.password is on disk.
     if [[ "$VALKEY_REPLICA" == "true" ]]; then
         run_phase "ValKey Replica" configure_valkey_replica false "${resolved[@]}"
@@ -5558,8 +5553,12 @@ main() {
         prompt_setup_service
     fi
 
-    # Transaction commit: all install phases succeeded, so EXIT / Ctrl-C from
-    # here on must NOT roll back the finished installation.
+    # Transaction commit: all install phases succeeded, so shred the one-shot join bundle
+    # now (never before Services/Verification pass, so a rollback leaves it for retry).
+    if [[ -n "${JOIN_BUNDLE:-}" && -f "$JOIN_BUNDLE" && "$DRY_RUN" != "true" ]]; then
+        shred -u "$JOIN_BUNDLE" 2>/dev/null || rm -f "$JOIN_BUNDLE"
+        log_info "Join bundle shredded after verified install"
+    fi
     TXN_COMMITTED="true"
     trap - EXIT INT TERM
 
