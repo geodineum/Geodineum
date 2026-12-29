@@ -647,12 +647,13 @@ geodeploy_announce_deployed() {
     local gnode_dir="${GEODINEUM_ROOT}/gNode"
     local vcli="${gnode_dir}/scripts/valkey-cli-secure.sh"
     [[ -x "$vcli" && ! -L "$vcli" ]] || { geodeploy_log "${name}: WARN component_deployed not announced (valkey-cli-secure.sh not found)"; return 0; }
-    local ns node data id
+    local ns node vk_user data id
     ns="$(_gd_daemon_env GNODE_TOPOLOGY_NAMESPACE)"; ns="${ns:-geodineum}"
     node="$(_gd_daemon_env GNODE_NODE_ID)"; node="${node:-$(hostname -s)}"
+    vk_user="$(_gd_daemon_env VALKEY_USER)"; vk_user="${vk_user:-gnode_daemon}"
     data=$(printf '{"component":"%s","rev":"%s","node":"%s","ts":%s}' "$name" "${rev:0:12}" "$node" "$(date +%s)")
     id=$(_gd_exec_checkout_script "$gnode_dir" "$vcli" "$name" \
-        env VALKEY_USER=gnode_daemon timeout 5 "$vcli" XADD "{${ns}}:gnode:broadcast:global" MAXLEN '~' 1000 '*' \
+        env "VALKEY_USER=${vk_user}" timeout 5 "$vcli" XADD "{${ns}}:gnode:broadcast:global" MAXLEN '~' 1000 '*' \
         type component_deployed data "$data" 2>&1) || true
     if [[ "$id" =~ ^[0-9]+-[0-9]+$ ]]; then
         geodeploy_log "${name}: announced component_deployed"
@@ -671,9 +672,10 @@ geodeploy_action_generation_bump() {
         geodeploy_log "${name}: WARN generation-bump skipped (valkey-cli-secure.sh not found)"
         return 0
     fi
-    local sites
+    local sites vk_user
+    vk_user="$(_gd_daemon_env VALKEY_USER)"; vk_user="${vk_user:-gnode_daemon}"
     sites=$(_gd_exec_checkout_script "$gnode_dir" "$vcli" "$name" \
-        env VALKEY_USER=gnode_daemon "$vcli" SMEMBERS gnode:sites:registry 2>/dev/null) || sites=""
+        env "VALKEY_USER=${vk_user}" "$vcli" SMEMBERS gnode:sites:registry 2>/dev/null) || sites=""
     if [[ -z "$sites" ]]; then
         geodeploy_log "${name}: WARN generation-bump skipped (registry unreadable as daemon tier — APCu config stale for up to 300 s)"
         return 0
@@ -682,7 +684,7 @@ geodeploy_action_generation_bump() {
     while IFS= read -r site; do
         [[ -n "$site" ]] || continue
         if gen=$(_gd_exec_checkout_script "$gnode_dir" "$vcli" "$name" \
-            env VALKEY_USER=gnode_daemon "$vcli" FCALL GNODE_CONSTELLATION_GENERATION_INCR 0 "$site" "deploy:${name}" 2>&1); then
+            env "VALKEY_USER=${vk_user}" "$vcli" FCALL GNODE_CONSTELLATION_GENERATION_INCR 0 "$site" "deploy:${name}" 2>&1); then
             n=$((n + 1))
         else
             geodeploy_log "${name}: WARN generation-bump failed for ${site}: ${gen}"
