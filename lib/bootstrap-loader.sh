@@ -134,12 +134,13 @@ __geodineum_valkey_cli() {
     local user_arg=()
     case "$(basename "$pwfile")" in
         valkey_node.password)
-            local _nu="${VALKEY_USER:-}"
-            [[ -z "$_nu" ]] && _nu="$(__geodineum_read_node_user 2>/dev/null || true)"
+            local _nu
+            _nu="$(__geodineum_read_node_user 2>/dev/null || true)"
+            [[ -z "$_nu" ]] && _nu="${VALKEY_USER:-}"
             [[ -n "$_nu" ]] && user_arg=(--user "$_nu")
             ;;
         valkey_daemon.password)
-            user_arg=(--user "${VALKEY_USER:-gnode_daemon}")
+            user_arg=(--user gnode_daemon)
             ;;
         valkey.password|valkey_admin.password)
             # admin password: default user; no --user flag
