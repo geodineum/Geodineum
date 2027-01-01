@@ -17,7 +17,8 @@ Usage: sudo geodineum site pool <site_id> [plan|apply|verify|revert|show] [optio
   show      print the record
 
 Options (apply; stored in /etc/geodineum/web/<site_id>.env and reused by later runs):
-  --docroot <dir>     a docroot of this site id; repeat for a preview copy (default /var/www/<domain from id>)
+  --docroot <dir>       a docroot of this site id; repeat for a preview copy (default /var/www/<domain from id>)
+  --extra-basedir <dir> extra read-only path added to open_basedir (repeat as needed; e.g. /opt/geodineum/Geodine-FrontEnd)
   --kind wp|standalone
   --ext | --no-ext    let the site load optional extensions (GEODINEUM_EXTENSIONS_DIR / GEODINEUM_EXTENSIONS_GROUP), or stop it
   --no-dash           take the site user out of geodineum-dash (kept for old records; every apply
@@ -35,9 +36,10 @@ ID="${1:-}"
 [[ "$ID" =~ ^[a-z0-9_]+$ ]] || { echo "site_id must be [a-z0-9_]+" >&2; exit 2; }
 shift
 ACTION=plan; [[ $# -gt 0 && "$1" != --* ]] && { ACTION="$1"; shift; }
-DOCROOTS=() KIND="" PRO="" DASH="" MAXC="" BASEDIR="" PURGE=0 PHPARG=
+DOCROOTS=() EXTRA_BASEDIRS=() KIND="" PRO="" DASH="" MAXC="" BASEDIR="" PURGE=0 PHPARG=
 while [[ $# -gt 0 ]]; do case "$1" in
     --docroot) DOCROOTS+=("${2%/}"); shift 2 ;;
+    --extra-basedir) EXTRA_BASEDIRS+=("${2%/}"); shift 2 ;;
     --kind) KIND="$2"; shift 2 ;;
     --ext|--pro) PRO=1; shift ;;
     --no-ext|--no-pro) PRO=0; shift ;;
@@ -85,8 +87,17 @@ load_record() {
     SP_DASH=0
     [[ -n "$MAXC" ]] && SP_MAX_CHILDREN="$MAXC"
     [[ -n "$BASEDIR" ]] && SP_BASEDIR="$BASEDIR"
-    # shellcheck disable=SC2086
-    [[ "$SP_KIND" == wp ]] && SP_EXTRA_BASEDIR="$(site_pool_detect_extra $SP_DOCROOTS)"
+    if [[ "$SP_KIND" == wp ]]; then
+        # shellcheck disable=SC2086
+        local detected; detected="$(site_pool_detect_extra $SP_DOCROOTS)"
+        if (( ${#EXTRA_BASEDIRS[@]} )); then
+            SP_EXTRA_BASEDIR="$(printf '%s\n' $detected "${EXTRA_BASEDIRS[@]}" | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+        else
+            SP_EXTRA_BASEDIR="$detected"
+        fi
+    elif (( ${#EXTRA_BASEDIRS[@]} )); then
+        SP_EXTRA_BASEDIR="$(printf '%s\n' "${EXTRA_BASEDIRS[@]}" | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+    fi
     SP_SITE_USER="$U"
     return 0
 }
@@ -137,9 +148,9 @@ tree_acl() {   # <docroot> (FD-relative via safe-fs.py; zero TOCTOU)
     _sp_safe_fs setfacl-tree "$1" --acl-op m --default --spec "u:$U:rX,o::---" --type d 2>/dev/null || true
 }
 
-EXT_DIR="${GEODINEUM_EXTENSIONS_DIR:-/opt/geodineum/extensions}"
+EXT_DIR="$(site_pool_ext_dir)"
 EXT_GCORE="${EXT_DIR}/gCore"
-EXT_GROUP="${GEODINEUM_EXTENSIONS_GROUP:-geodineum-ext}"
+EXT_GROUP="$(site_pool_ext_group)"
 
 # Shared /opt trees the site loads, and whether its user can open them.
 shared_unreadable() {

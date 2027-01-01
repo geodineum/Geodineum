@@ -101,6 +101,30 @@ site_pool_writable_dirs() {   # <docroot> -> absolute existing writable dirs
     return 0
 }
 
+site_pool_ext_dir() {
+    if [[ -n "${GEODINEUM_EXTENSIONS_DIR:-}" ]]; then
+        printf '%s' "$GEODINEUM_EXTENSIONS_DIR"
+    elif [[ -d /opt/geodineum/extensions ]]; then
+        printf '%s' /opt/geodineum/extensions
+    elif [[ -d /opt/geodineum/pro ]]; then
+        printf '%s' /opt/geodineum/pro
+    else
+        printf '%s' /opt/geodineum/extensions
+    fi
+}
+
+site_pool_ext_group() {
+    if [[ -n "${GEODINEUM_EXTENSIONS_GROUP:-}" ]]; then
+        printf '%s' "$GEODINEUM_EXTENSIONS_GROUP"
+    elif getent group geodineum-ext >/dev/null 2>&1; then
+        printf '%s' geodineum-ext
+    elif getent group geodineum-pro >/dev/null 2>&1; then
+        printf '%s' geodineum-pro
+    else
+        printf '%s' geodineum-ext
+    fi
+}
+
 site_pool_basedir() {   # uses SP_*; prints the open_basedir value
     local parts=() d
     for d in $SP_DOCROOTS; do parts+=("$d"); done
@@ -114,7 +138,7 @@ site_pool_basedir() {   # uses SP_*; prints the open_basedir value
     [[ -d "$SITE_POOL_CREDS/portal-$SP_SITE_ID" ]] && parts+=("$SITE_POOL_CREDS/portal-$SP_SITE_ID")
     [[ -f "$SITE_POOL_CREDS/${SP_SITE_ID}_code_key" ]] && parts+=("$SITE_POOL_CREDS/${SP_SITE_ID}_code_key")
     [[ -f "$SITE_POOL_CREDS/${SP_SITE_ID}_gflow_proxy_secret" ]] && parts+=("$SITE_POOL_CREDS/${SP_SITE_ID}_gflow_proxy_secret")
-    [[ "$SP_PRO" == 1 ]] && parts+=("${GEODINEUM_EXTENSIONS_DIR:-/opt/geodineum/extensions}/gCore")
+    [[ "$SP_PRO" == 1 ]] && parts+=("$(site_pool_ext_dir)/gCore")
     local IFS=:; printf '%s' "${parts[*]}"
 }
 

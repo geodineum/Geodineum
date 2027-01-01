@@ -6,8 +6,8 @@ HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "$HERE/../../lib/site-pool.sh"
 HOST="on $(hostname -s):"
 BACKUPS=/var/backups/geodineum-site-pools
-EXT_TREE="${GEODINEUM_EXTENSIONS_DIR:-/opt/geodineum/extensions}/gCore"
-EXT_GROUP="${GEODINEUM_EXTENSIONS_GROUP:-geodineum-ext}"
+EXT_TREE="$(site_pool_ext_dir)/gCore"
+EXT_GROUP="$(site_pool_ext_group)"
 LEAVE="geodineum-web geodineum-client geodineum-dash geodineum-bootstrap"
 
 usage() {
