@@ -66,13 +66,13 @@ site_pool_closed() {
 site_pool_read() {   # <record file>
     local line k v
     SP_SITE_ID="" SP_SITE_USER="" SP_KIND="" SP_DOCROOTS="" SP_WRITABLE="" SP_PRO=0 SP_DASH=0
-    SP_MAX_CHILDREN="" SP_BASEDIR=1 SP_EXTRA_BASEDIR="" SP_CRED_OWNER_BEFORE="" SP_PHP=""
+    SP_MAX_CHILDREN="" SP_BASEDIR=1 SP_EXTRA_BASEDIR="" SP_CRED_OWNER_BEFORE="" SP_PHP="" SP_UPLOAD_LIMIT_MB=""
     [[ -r "$1" ]] || return 1
     while IFS= read -r line; do
         [[ "$line" =~ ^([A-Z_]+)=\"([^\"]*)\"$ ]] || continue
         k="${BASH_REMATCH[1]}" v="${BASH_REMATCH[2]}"
         case "$k" in
-            SITE_ID|SITE_USER|KIND|DOCROOTS|WRITABLE|PRO|DASH|MAX_CHILDREN|BASEDIR|EXTRA_BASEDIR|CRED_OWNER_BEFORE|PHP)
+            SITE_ID|SITE_USER|KIND|DOCROOTS|WRITABLE|PRO|DASH|MAX_CHILDREN|BASEDIR|EXTRA_BASEDIR|CRED_OWNER_BEFORE|PHP|UPLOAD_LIMIT_MB)
                 printf -v "SP_$k" '%s' "$v" ;;
         esac
     done < "$1"
@@ -192,6 +192,13 @@ EOF
         printf 'php_admin_value[open_basedir] = %s\n' "$(site_pool_basedir)"
         # gCore reads its own pool's list here: an ini_get() in shared code returns another pool's value.
         printf 'env[GCORE_OPEN_BASEDIR] = %s\n' "$(site_pool_basedir)"
+    fi
+    if [[ -n "${SP_UPLOAD_LIMIT_MB:-}" && "$SP_UPLOAD_LIMIT_MB" =~ ^[0-9]+$ && "$SP_UPLOAD_LIMIT_MB" -gt 0 ]]; then
+        local mem_mb=$(( SP_UPLOAD_LIMIT_MB * 2 ))
+        (( mem_mb < 512 )) && mem_mb=512
+        printf 'php_admin_value[post_max_size] = %dM\n' "$SP_UPLOAD_LIMIT_MB"
+        printf 'php_admin_value[upload_max_filesize] = %dM\n' "$SP_UPLOAD_LIMIT_MB"
+        printf 'php_admin_value[memory_limit] = %dM\n' "$mem_mb"
     fi
     return 0
 }

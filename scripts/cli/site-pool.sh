@@ -24,8 +24,9 @@ Options (apply; stored in /etc/geodineum/web/<site_id>.env and reused by later r
   --no-dash           take the site user out of geodineum-dash (kept for old records; every apply
                       does it). There is no --dash: that token reads every key, every site's
                       secrets included, so a site's PHP never holds it
-  --max-children <n>  default 8
-  --php <x.y>         move the pool to this PHP (kept in the record; a new record starts on the
+  --max-children <n>    default 8
+  --upload-limit-mb <n> raise pool post_max_size/upload_max_filesize (e.g. 272 for Cartridge Hub)
+  --php <x.y>           move the pool to this PHP (kept in the record; a new record starts on the
                       version that serves the shared pool, never on another one merely installed)
   --no-basedir        leave open_basedir off (to tell its breakage apart from the user switch)
 EOF
@@ -36,7 +37,7 @@ ID="${1:-}"
 [[ "$ID" =~ ^[a-z0-9_]+$ ]] || { echo "site_id must be [a-z0-9_]+" >&2; exit 2; }
 shift
 ACTION=plan; [[ $# -gt 0 && "$1" != --* ]] && { ACTION="$1"; shift; }
-DOCROOTS=() EXTRA_BASEDIRS=() KIND="" PRO="" DASH="" MAXC="" BASEDIR="" PURGE=0 PHPARG=
+DOCROOTS=() EXTRA_BASEDIRS=() KIND="" PRO="" DASH="" MAXC="" UPLOAD_MB="" BASEDIR="" PURGE=0 PHPARG=
 while [[ $# -gt 0 ]]; do case "$1" in
     --docroot) DOCROOTS+=("${2%/}"); shift 2 ;;
     --extra-basedir) EXTRA_BASEDIRS+=("${2%/}"); shift 2 ;;
@@ -46,6 +47,7 @@ while [[ $# -gt 0 ]]; do case "$1" in
     --dash) echo "--dash: a site's PHP never holds the dashboard credential (it reads every key, every site's secrets included)" >&2; exit 2 ;;
     --no-dash) DASH=0; shift ;;
     --max-children) MAXC="$2"; shift 2 ;;
+    --upload-limit-mb) UPLOAD_MB="$2"; [[ "$UPLOAD_MB" =~ ^[0-9]+$ ]] || { echo "--upload-limit-mb <int>" >&2; exit 2; }; shift 2 ;;
     --php) PHPARG="$2"; [[ "$PHPARG" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "--php x.y" >&2; exit 2; }; shift 2 ;;
     --no-basedir) BASEDIR=0; shift ;;
     --purge) PURGE=1; shift ;;
@@ -66,7 +68,7 @@ run() { echo "  + $*"; if (( APPLY )); then "$@"; fi; }
 
 load_record() {
     if site_pool_read "$REC" 2>/dev/null; then :; else
-        SP_SITE_ID="$ID" SP_SITE_USER="$U" SP_KIND="" SP_DOCROOTS="" SP_PRO=0 SP_DASH=0 SP_MAX_CHILDREN="" SP_BASEDIR=1 SP_EXTRA_BASEDIR="" SP_CRED_OWNER_BEFORE="" SP_PHP=""
+        SP_SITE_ID="$ID" SP_SITE_USER="$U" SP_KIND="" SP_DOCROOTS="" SP_PRO=0 SP_DASH=0 SP_MAX_CHILDREN="" SP_BASEDIR=1 SP_EXTRA_BASEDIR="" SP_CRED_OWNER_BEFORE="" SP_PHP="" SP_UPLOAD_LIMIT_MB=""
     fi
     [[ -n "$PHPARG" ]] && SP_PHP="$PHPARG"
     if [[ -z "$SP_PHP" ]]; then
@@ -86,6 +88,7 @@ load_record() {
     # A web pool never reads the dashboard credential: an older record's DASH="1" is cleared here.
     SP_DASH=0
     [[ -n "$MAXC" ]] && SP_MAX_CHILDREN="$MAXC"
+    [[ -n "$UPLOAD_MB" ]] && SP_UPLOAD_LIMIT_MB="$UPLOAD_MB"
     [[ -n "$BASEDIR" ]] && SP_BASEDIR="$BASEDIR"
     if [[ "$SP_KIND" == wp ]]; then
         # shellcheck disable=SC2086
@@ -118,6 +121,7 @@ BASEDIR="$SP_BASEDIR"
 EXTRA_BASEDIR="$SP_EXTRA_BASEDIR"
 CRED_OWNER_BEFORE="$SP_CRED_OWNER_BEFORE"
 PHP="$SP_PHP"
+UPLOAD_LIMIT_MB="${SP_UPLOAD_LIMIT_MB:-}"
 EOF
     chmod 0640 "$REC"
 }
